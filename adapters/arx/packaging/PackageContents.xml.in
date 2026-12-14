@@ -11,9 +11,9 @@
   ProductCode="{8D5B62A1-4F2C-4E91-9A0E-7C1D8E3A5B21}"
   UpgradeCode="{C4E19A72-8B35-4D1F-A6C2-1F9E4B8D2A73}">
   <CompanyDetails
-    Name="Techton7"
-    Url="https://github.com/techton7/cadf"
-    Email="gocoder7@gmail.com" />
+    Name="SpanLane"
+    Url="https://github.com/spanlane/cadf"
+    Email="dev@spanlane.app" />
 
   <Components Description="macOS AutoCAD 2024 (R24.3) CADF Adapter">
     <RuntimeRequirements

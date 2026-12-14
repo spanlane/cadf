@@ -2,19 +2,19 @@
 
 # CADF Tier 2 Private Release Orchestrator Runbook
 
-This directory contains the reference release workflow and operational runbook for building, signing, notarizing, and packaging the official CADF AutoCAD and BricsCAD adapters in a private release repository (for example, `techton7/cadf-release`).
+This directory contains the reference release workflow and operational runbook for building, signing, notarizing, and packaging the official CADF AutoCAD and BricsCAD adapters in a private release repository (for example, `spanlane/cadf-release`).
 
 ## Architecture & Security Boundaries
 
 CADF separates CI and release automation into two strict tiers:
 
-1. **Tier 1 Public CI (`techton7/cadf/.github/workflows/ci.yml`)**:
+1. **Tier 1 Public CI (`spanlane/cadf/.github/workflows/ci.yml`)**:
    - Runs on GitHub-hosted `ubuntu-latest`, `macos-latest`, and `windows-latest` runners.
    - Contains zero proprietary CAD SDKs, zero signing secrets, and zero self-hosted runners.
    - Verifies Rust formatting, Clippy, rustdoc, workspace tests, `no_std`, `wasm32`, C99/C++17 FFI ABI harness, benchmark smoke, and packaging script syntax.
 
 2. **Tier 2 Private Release Orchestrator (`docs/release-orchestrator/release-adapters.yml`)**:
-   - Hosted in a private repository (`techton7/cadf-release`) triggered manually via `workflow_dispatch` with an immutable `cadf_tag` from `techton7/cadf`.
+   - Hosted in a private repository (`spanlane/cadf-release`) triggered manually via `workflow_dispatch` with an immutable `cadf_tag` from `spanlane/cadf`.
    - Runs on private self-hosted runners (`[self-hosted, macOS, ARM64]` and `[self-hosted, windows, x64]`) where proprietary ObjectARX and BricsCAD BRX SDKs are installed locally and exposed via machine-local environment variables.
    - **Never** attach self-hosted runners to public repositories or run them on untrusted pull requests.
 
@@ -50,7 +50,7 @@ When running with `mode=release`, the packaging scripts fail closed if any requi
 | `WIN_SIGN_CERT_PFX` | Windows | Base64-encoded `.pfx` code-signing certificate (or file path on runner), paired with `WIN_SIGN_CERT_PASSWORD`. |
 | `WIN_SIGN_CERT_SHA1` | Windows | Alternative to PFX: SHA-1 thumbprint of a certificate installed in the Windows Certificate Store or HSM. |
 | `WIN_SIGN_TIMESTAMP_URL` | Windows | RFC 3161 timestamp authority URL (defaults to `http://timestamp.digicert.com`). |
-| `RELEASE_UPLOAD_TOKEN` | All | Fine-grained GitHub PAT with `contents: write` scoped strictly to `techton7/cadf` for `gh release upload`. |
+| `RELEASE_UPLOAD_TOKEN` | All | Fine-grained GitHub PAT with `contents: write` scoped strictly to `spanlane/cadf` for `gh release upload`. |
 
 ## Modes: `release` vs `unsigned-preview`
 
@@ -63,4 +63,4 @@ When running with `mode=release`, the packaging scripts fail closed if any requi
 
 ## Downstream Custom-Adapter Builders
 
-Organizations building customized CADF adapters from `techton7/cadf` can reuse `adapters/arx/packaging/macos/package_macos.sh` and `adapters/arx/packaging/windows/package_windows.ps1` directly by injecting their own signing identities via the environment variables above, or run `--mode unsigned-preview` / `-Mode unsigned-preview` for internal QA and validation builds without any certificates.
+Organizations building customized CADF adapters from `spanlane/cadf` can reuse `adapters/arx/packaging/macos/package_macos.sh` and `adapters/arx/packaging/windows/package_windows.ps1` directly by injecting their own signing identities via the environment variables above, or run `--mode unsigned-preview` / `-Mode unsigned-preview` for internal QA and validation builds without any certificates.

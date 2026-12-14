@@ -252,7 +252,7 @@ strip_pkg_appledouble() {
 pkgbuild \
     --root "${BUNDLE_ROOT}" \
     --component-plist "${BUNDLE_COMPONENT_PLIST}" \
-    --identifier "org.techton7.cadf.adapter.bundle" \
+    --identifier "app.spanlane.cadf.adapter.bundle" \
     --version "${VERSION}" \
     --scripts "${PKG_SCRIPTS_DIR}" \
     "${PKG_COMPONENTS_DIR}/cadf-bundle.pkg"
@@ -261,7 +261,7 @@ strip_pkg_appledouble "${PKG_COMPONENTS_DIR}/cadf-bundle.pkg" "${BUNDLE_ROOT}"
 pkgbuild \
     --root "${LAUNCHER_ROOT}" \
     --component-plist "${LAUNCHER_COMPONENT_PLIST}" \
-    --identifier "org.techton7.cadf.adapter.launcher" \
+    --identifier "app.spanlane.cadf.adapter.launcher" \
     --version "${VERSION}" \
     "${PKG_COMPONENTS_DIR}/cadf-launcher.pkg"
 strip_pkg_appledouble "${PKG_COMPONENTS_DIR}/cadf-launcher.pkg" "${LAUNCHER_ROOT}"
@@ -274,19 +274,19 @@ cat > "${DIST_XML}" <<EOF
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <choices-outline>
         <line choice="default">
-            <line choice="org.techton7.cadf.adapter.bundle"/>
-            <line choice="org.techton7.cadf.adapter.launcher"/>
+            <line choice="app.spanlane.cadf.adapter.bundle"/>
+            <line choice="app.spanlane.cadf.adapter.launcher"/>
         </line>
     </choices-outline>
     <choice id="default"/>
-    <choice id="org.techton7.cadf.adapter.bundle" visible="false">
-        <pkg-ref id="org.techton7.cadf.adapter.bundle"/>
+    <choice id="app.spanlane.cadf.adapter.bundle" visible="false">
+        <pkg-ref id="app.spanlane.cadf.adapter.bundle"/>
     </choice>
-    <choice id="org.techton7.cadf.adapter.launcher" visible="false">
-        <pkg-ref id="org.techton7.cadf.adapter.launcher"/>
+    <choice id="app.spanlane.cadf.adapter.launcher" visible="false">
+        <pkg-ref id="app.spanlane.cadf.adapter.launcher"/>
     </choice>
-    <pkg-ref id="org.techton7.cadf.adapter.bundle" version="${VERSION}" onConclusion="none">cadf-bundle.pkg</pkg-ref>
-    <pkg-ref id="org.techton7.cadf.adapter.launcher" version="${VERSION}" onConclusion="none">cadf-launcher.pkg</pkg-ref>
+    <pkg-ref id="app.spanlane.cadf.adapter.bundle" version="${VERSION}" onConclusion="none">cadf-bundle.pkg</pkg-ref>
+    <pkg-ref id="app.spanlane.cadf.adapter.launcher" version="${VERSION}" onConclusion="none">cadf-launcher.pkg</pkg-ref>
 </installer-gui-script>
 EOF
 

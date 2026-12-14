@@ -10,7 +10,7 @@
     <key>CFBundleExecutable</key>
     <string>cadf_launcher</string>
     <key>CFBundleIdentifier</key>
-    <string>org.techton7.cadf.launcher</string>
+    <string>app.spanlane.cadf.launcher</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -29,7 +29,7 @@
     <array>
         <dict>
             <key>UTTypeIdentifier</key>
-            <string>org.techton7.cadf</string>
+            <string>app.spanlane.cadf</string>
             <key>UTTypeDescription</key>
             <string>CADF Open CAD Document</string>
             <key>UTTypeConformsTo</key>
@@ -56,7 +56,7 @@
             <string>Alternate</string>
             <key>LSItemContentTypes</key>
             <array>
-                <string>org.techton7.cadf</string>
+                <string>app.spanlane.cadf</string>
             </array>
         </dict>
     </array>

@@ -483,7 +483,7 @@ fn generate_synthetic_doc(entity_count: usize) -> Result<Document, String> {
         id: 1,
         version_major: 1,
         version_minor: 0,
-        name: "com.techton7.bim-meta".to_string(),
+        name: "app.spanlane.bim-meta".to_string(),
     });
 
     let blob_id = 0xB10B_0001u64;

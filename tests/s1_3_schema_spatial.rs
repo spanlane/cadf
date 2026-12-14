@@ -22,7 +22,7 @@ use cadf::{
 fn round_trip_all_seven_core_tables() {
     let mut pool = StringPool::new();
     let s_author_k = pool.intern("author").expect("intern");
-    let s_author_v = pool.intern("TechtonCAD").expect("intern");
+    let s_author_v = pool.intern("SpanLaneCAD").expect("intern");
     let s_layer0 = pool.intern("0").expect("intern");
     let s_layer_wall = pool.intern("A-WALL").expect("intern");
     let s_lt_cont = pool.intern("Continuous").expect("intern");
@@ -36,7 +36,7 @@ fn round_trip_all_seven_core_tables() {
 
     // Verify canonical deduplication.
     assert_eq!(pool.intern("A-WALL").expect("dedup"), s_layer_wall);
-    assert_eq!(pool.get(s_author_v), Some("TechtonCAD"));
+    assert_eq!(pool.get(s_author_v), Some("SpanLaneCAD"));
 
     let limits = Limits::default();
     let mut budget = WorkBudget::new(limits.max_work_units);

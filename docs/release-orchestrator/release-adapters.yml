@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Tier 2 Private Release Orchestrator Reference Workflow (for techton7/cadf-release).
+# Tier 2 Private Release Orchestrator Reference Workflow (for spanlane/cadf-release).
 # Runs ONLY on private self-hosted runners with machine-local proprietary CAD SDKs.
 # Never trigger this workflow on untrusted public pull requests.
 
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       cadf_tag:
-        description: "Git tag or commit SHA in techton7/cadf to build (e.g. v0.1.1)"
+        description: "Git tag or commit SHA in spanlane/cadf to build (e.g. v0.1.1)"
         required: true
         type: string
       mode:
@@ -21,7 +21,7 @@ on:
           - release
           - unsigned-preview
       upload_release:
-        description: "Upload signed/preview artifacts to techton7/cadf GitHub Release"
+        description: "Upload signed/preview artifacts to spanlane/cadf GitHub Release"
         required: false
         default: false
         type: boolean
@@ -34,10 +34,10 @@ jobs:
     name: Build & Package macOS Adapters
     runs-on: [self-hosted, macOS, ARM64]
     steps:
-      - name: Checkout techton7/cadf at requested tag
+      - name: Checkout spanlane/cadf at requested tag
         uses: actions/checkout@v4
         with:
-          repository: techton7/cadf
+          repository: spanlane/cadf
           ref: ${{ inputs.cadf_tag }}
           path: cadf
 
@@ -110,10 +110,10 @@ jobs:
     name: Build & Package Windows Adapters
     runs-on: [self-hosted, windows, x64]
     steps:
-      - name: Checkout techton7/cadf at requested tag
+      - name: Checkout spanlane/cadf at requested tag
         uses: actions/checkout@v4
         with:
-          repository: techton7/cadf
+          repository: spanlane/cadf
           ref: ${{ inputs.cadf_tag }}
           path: cadf
 
@@ -178,7 +178,7 @@ jobs:
           path: ${{ runner.temp }}\dist-windows\*
 
   publish-release:
-    name: Publish to techton7/cadf Release
+    name: Publish to spanlane/cadf Release
     needs: [build-macos, build-windows]
     if: ${{ inputs.upload_release == true }}
     runs-on: ubuntu-latest
@@ -203,9 +203,9 @@ jobs:
           cp dist/windows/*.msi dist/windows/*.zip dist/combined/ 2>/dev/null || true
           (cd dist/combined && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
 
-      - name: Upload assets to techton7/cadf GitHub Release
+      - name: Upload assets to spanlane/cadf GitHub Release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_UPLOAD_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "${{ inputs.cadf_tag }}" dist/combined/* --repo techton7/cadf --clobber
+          gh release upload "${{ inputs.cadf_tag }}" dist/combined/* --repo spanlane/cadf --clobber

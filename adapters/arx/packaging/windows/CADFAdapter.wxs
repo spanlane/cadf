@@ -4,7 +4,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
     Name="CADF Official Adapter"
-    Manufacturer="Techton7"
+    Manufacturer="SpanLane"
     Version="$(var.CadfVersion)"
     UpgradeCode="C4E19A72-8B35-4D1F-A6C2-1F9E4B8D2A73"
     Scope="perMachine">
@@ -22,7 +22,7 @@
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="Techton7Dir" Name="Techton7">
+      <Directory Id="SpanLaneDir" Name="SpanLane">
         <Directory Id="LauncherDir" Name="CADF Adapter" />
       </Directory>
     </StandardDirectory>

@@ -1,12 +1,11 @@
 [package]
 name = "cadf-ffi"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-authors = ["GoCoder <gocoder7@gmail.com>"]
+authors = ["SpanLane Contributors"]
 license = "MIT OR Apache-2.0"
 description = "Batch C-ABI static/dynamic FFI layer for CADF host adapters."
-repository = "https://github.com/techton7/cadf"
-homepage = "https://github.com/techton7/cadf"
+repository = "https://github.com/spanlane/cadf"
 
 [lib]
 name = "cadf_ffi"

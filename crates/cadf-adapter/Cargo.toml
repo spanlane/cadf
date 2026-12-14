@@ -1,12 +1,11 @@
 [package]
 name = "cadf-adapter"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-authors = ["GoCoder <gocoder7@gmail.com>"]
+authors = ["SpanLane Contributors"]
 license = "MIT OR Apache-2.0"
 description = "Host-neutral CADF custom adapter SDK, capability negotiation, fallback lowering, and conformance helpers."
-repository = "https://github.com/techton7/cadf"
-homepage = "https://github.com/techton7/cadf"
+repository = "https://github.com/spanlane/cadf"
 
 [features]
 default = ["std"]

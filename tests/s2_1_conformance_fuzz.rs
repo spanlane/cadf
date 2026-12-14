@@ -360,7 +360,7 @@ fn build_rich_fixture_document() -> (
     spaces.insert(model_space, model_entities);
     spaces.insert(paper_space, paper_entities);
 
-    // Extension: techton.bim.wall (optional, not required so older Editor B can open & edit)
+    // Extension: app.spanlane.bim.wall (optional, not required so older Editor B can open & edit)
     let custom_wall_id = id_gen.next_id();
     let cascade_blob_id = 0xB10B_0001_u64;
     let cascade_target_fp = canonical_geometry_fingerprint(
@@ -373,7 +373,7 @@ fn build_rich_fixture_document() -> (
     let extensions = ExtensionStore {
         extensions_used: vec![ExtensionDecl {
             id: 1,
-            name: "techton.bim.wall".to_string(),
+            name: "app.spanlane.bim.wall".to_string(),
             version_major: 1,
             version_minor: 0,
         }],
@@ -684,7 +684,7 @@ fn deterministic_mutation_fuzzer_zero_panics_within_budget() {
             let _ = verify_container(&src, limits);
             let _ = doctor_container(&src, limits);
             let _ = inspect_container(&src, limits);
-            let _ = Document::open(src, limits, &["techton.bim.wall"]);
+            let _ = Document::open(src, limits, &["app.spanlane.bim.wall"]);
         }));
         assert!(res.is_ok(), "unwind panic on mutation case #{idx}");
     }
@@ -732,7 +732,7 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
     assert_eq!(verify_v1.custom_entity_count, 1);
     assert_eq!(verify_v1.extension_count, 1);
 
-    // 2. Editor B (unaware of `techton.bim.wall`) opens the document
+    // 2. Editor B (unaware of `app.spanlane.bim.wall`) opens the document
     let mut doc_b =
         Document::open(SliceSource::new(&bytes_v1), Limits::default(), &[]).expect("Editor B open");
 
@@ -810,7 +810,7 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
     let reopened = Document::open(
         SliceSource::new(&bytes_v2),
         Limits::default(),
-        &["techton.bim.wall"],
+        &["app.spanlane.bim.wall"],
     )
     .expect("Editor A reopen");
 

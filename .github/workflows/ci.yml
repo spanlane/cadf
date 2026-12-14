@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Tier 1 Public CI for techton7/cadf.
+# Tier 1 Public CI for spanlane/cadf.
 # Runs exclusively on GitHub-hosted runners with zero proprietary CAD SDKs and zero self-hosted runners.
 
 name: CI
