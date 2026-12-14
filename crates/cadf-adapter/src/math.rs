@@ -5,6 +5,10 @@ use core::f64::consts::{FRAC_2_PI, TAU};
 #[cfg(not(feature = "std"))]
 use core::f64::consts::{FRAC_PI_2, PI};
 
+pub use cadf::math::{
+    normalize_unit_extrusion, ocs_to_wcs, validate_rigid_2d_matrix, wcs_to_ocs, OcsBasis,
+    AAA_THRESHOLD, DEFAULT_NORMAL_EPS, RIGID_2D_EPS,
+};
 use cadf::DEFAULT_EXTRUSION_NORMAL;
 
 /// Pure `no_std` IEEE-754 absolute value.
@@ -203,57 +207,9 @@ pub(crate) fn normalize3(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Normalizes an extrusion vector to unit length, returning `None` when it is within `eps`
-/// of the default `+Z` normal `[0.0, 0.0, 1.0]` (or when `normal` is zero/non-finite).
-#[must_use]
-pub fn normalize_unit_extrusion(normal: [f64; 3], eps: f64) -> Option<[f64; 3]> {
-    let len = sqrt_f64(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
-    if len == 0.0 || !len.is_finite() {
-        return None;
-    }
-    let unit = [normal[0] / len, normal[1] / len, normal[2] / len];
-    let tol = if eps.is_finite() && eps >= 0.0 {
-        eps
-    } else {
-        0.0
-    };
-    if abs_f64(unit[0]) <= tol && abs_f64(unit[1]) <= tol && abs_f64(unit[2] - 1.0) <= tol {
-        None
-    } else {
-        Some(unit)
-    }
-}
-
 /// Computes the orthonormal right-handed OCS basis `(u, v, w)` for `normal` using the
-/// standard CAD Arbitrary Axis Algorithm (`threshold = 1.0 / 64.0`).
+/// standard CAD Arbitrary Axis Algorithm (`AAA_THRESHOLD = 1.0 / 64.0`).
 #[must_use]
 pub fn arbitrary_axis_basis(normal: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
-    let w = normalize3(normal);
-    let threshold = 1.0 / 64.0;
-    let ref_axis = if abs_f64(w[0]) < threshold && abs_f64(w[1]) < threshold {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let u = normalize3(cross3(ref_axis, w));
-    let v = normalize3(cross3(w, u));
-    (u, v, w)
-}
-
-/// Transforms a 3D point from Object Coordinate System (OCS) defined by `normal` into WCS.
-#[must_use]
-pub fn ocs_to_wcs(point: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
-    let (u, v, w) = arbitrary_axis_basis(normal);
-    [
-        point[0] * u[0] + point[1] * v[0] + point[2] * w[0],
-        point[0] * u[1] + point[1] * v[1] + point[2] * w[1],
-        point[0] * u[2] + point[1] * v[2] + point[2] * w[2],
-    ]
-}
-
-/// Transforms a 3D point from World Coordinate System (WCS) into the OCS defined by `normal`.
-#[must_use]
-pub fn wcs_to_ocs(point: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
-    let (u, v, w) = arbitrary_axis_basis(normal);
-    [dot3(point, u), dot3(point, v), dot3(point, w)]
+    cadf::math::arbitrary_axis_basis(normal).as_tuple()
 }

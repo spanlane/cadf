@@ -5,17 +5,31 @@ use std::mem::size_of;
 use std::slice;
 
 use cadf::{
-    Aabb3, BindingKind, CodecId, Color, CommonProps, EntityId, LayerId, LayoutKind, Limits,
-    LinetypeId, OnDeletePolicy, OnTargetModifyPolicy, RefKind, RefStrength, TransformPolicy,
-    TypedRef, CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED, CUSTOM_ENTITY_FLAG_INVALIDATED,
-    ENTITY_FLAG_BY_BLOCK, ENTITY_FLAG_BY_LAYER, ENTITY_FLAG_VISIBLE, EXTENSION_FLAG_STALE_BINDING,
+    Aabb3, AssociativeAnchor, AssociativeBinding, BindingKind, BlockId, CodecId, Color,
+    CommonProps, DimStyleOverrideValues, DimStyleOverrides, EntityId, LayerId, LayoutKind, Limits,
+    LinetypeId, OnDeletePolicy, OnTargetModifyPolicy, RefKind, RefStrength, StringPool,
+    SubElementRef, TextStyleId, TransformPolicy, TypedRef, CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED,
+    CUSTOM_ENTITY_FLAG_INVALIDATED, CUSTOM_ENTITY_FLAG_UNBOUNDED, DIM_OVR_ANGULAR_PRECISION,
+    DIM_OVR_ANGULAR_UNIT_FORMAT, DIM_OVR_ANGULAR_ZERO_SUPPRESSION, DIM_OVR_ARROW_BLOCK_1,
+    DIM_OVR_ARROW_BLOCK_2, DIM_OVR_ARROW_SIZE, DIM_OVR_CENTER_MARK_SIZE, DIM_OVR_DECIMAL_SEPARATOR,
+    DIM_OVR_DIM_LINETYPE_ID, DIM_OVR_DIM_LINE_COLOR, DIM_OVR_DIM_LINE_WEIGHT,
+    DIM_OVR_EXT1_LINETYPE_ID, DIM_OVR_EXT2_LINETYPE_ID, DIM_OVR_EXT_LINE_COLOR,
+    DIM_OVR_EXT_LINE_EXTEND, DIM_OVR_EXT_LINE_OFFSET, DIM_OVR_EXT_LINE_WEIGHT,
+    DIM_OVR_LINEAR_PRECISION, DIM_OVR_LINEAR_SCALE, DIM_OVR_LINEAR_UNIT_FORMAT, DIM_OVR_POST_FIX,
+    DIM_OVR_SCALE_FACTOR, DIM_OVR_SUPPRESS_FLAGS, DIM_OVR_TEXT_ALIGNMENT_FLAGS, DIM_OVR_TEXT_COLOR,
+    DIM_OVR_TEXT_GAP, DIM_OVR_TEXT_HEIGHT, DIM_OVR_TEXT_HORIZONTAL_POS, DIM_OVR_TEXT_STYLE_ID,
+    DIM_OVR_TEXT_VERTICAL_POS, DIM_OVR_TICK_SIZE, DIM_OVR_ZERO_SUPPRESSION, ENTITY_FLAG_BY_BLOCK,
+    ENTITY_FLAG_BY_LAYER, ENTITY_FLAG_STALE_ASSOCIATIVITY, ENTITY_FLAG_VISIBLE,
+    EXTENSION_FLAG_STALE_BINDING, VIEWPORT_FLAG_BACK_CLIP, VIEWPORT_FLAG_FRONT_CLIP,
+    VIEWPORT_FLAG_LOCKED, VIEWPORT_FLAG_NON_RECT_CLIP, VIEWPORT_FLAG_ON, VIEWPORT_FLAG_PERSPECTIVE,
+    VIEWPORT_FLAG_UCS_FOLLOW,
 };
 
 use crate::error::{FfiError, FfiResult};
 use crate::handles::CadfCancelToken;
 
-/// Current CADF C-ABI version number.
-pub const CADF_ABI_VERSION: u32 = 1;
+/// Current CADF C-ABI version number (`2` for CADF v0.2).
+pub const CADF_ABI_VERSION: u32 = 2;
 
 /// Common entity flag: entity is visible.
 pub const CADF_ENTITY_FLAG_VISIBLE: u16 = 1 << 0;
@@ -23,6 +37,8 @@ pub const CADF_ENTITY_FLAG_VISIBLE: u16 = 1 << 0;
 pub const CADF_ENTITY_FLAG_BY_LAYER: u16 = 1 << 1;
 /// Common entity flag: entity inherits properties from its enclosing block.
 pub const CADF_ENTITY_FLAG_BY_BLOCK: u16 = 1 << 2;
+/// Common entity flag (v0.2): entity's associative binding is stale.
+pub const CADF_ENTITY_FLAG_STALE_ASSOCIATIVITY: u16 = 1 << 3;
 
 /// Layer flag: layer is turned off.
 pub const CADF_LAYER_FLAG_OFF: u16 = 1 << 0;
@@ -37,16 +53,187 @@ pub const CADF_LAYER_FLAG_PLOTTABLE: u16 = 1 << 3;
 pub const CADF_CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED: u16 = 0x0001;
 /// Custom entity flag: foreign transform invalidated cached payload state.
 pub const CADF_CUSTOM_ENTITY_FLAG_INVALIDATED: u16 = 0x0002;
+/// Custom entity flag (v0.2): unbounded custom entity routed unconditionally to Tier 0.
+pub const CADF_CUSTOM_ENTITY_FLAG_UNBOUNDED: u16 = 0x0004;
 /// Extension record flag: bound entity geometry changed since last sync.
 pub const CADF_EXTENSION_FLAG_STALE_BINDING: u16 = 0x0001;
+
+/// Viewport flag: viewport display is ON.
+pub const CADF_VIEWPORT_FLAG_ON: u32 = 1 << 0;
+/// Viewport flag: viewport display is locked.
+pub const CADF_VIEWPORT_FLAG_LOCKED: u32 = 1 << 1;
+/// Viewport flag: perspective mode enabled.
+pub const CADF_VIEWPORT_FLAG_PERSPECTIVE: u32 = 1 << 2;
+/// Viewport flag: front clipping plane enabled.
+pub const CADF_VIEWPORT_FLAG_FRONT_CLIP: u32 = 1 << 3;
+/// Viewport flag: back clipping plane enabled.
+pub const CADF_VIEWPORT_FLAG_BACK_CLIP: u32 = 1 << 4;
+/// Viewport flag: UCS follow mode enabled.
+pub const CADF_VIEWPORT_FLAG_UCS_FOLLOW: u32 = 1 << 5;
+/// Viewport flag: non-rectangular clip active.
+pub const CADF_VIEWPORT_FLAG_NON_RECT_CLIP: u32 = 1 << 6;
+
+/// Viewport clip tag: rectangular frame (`0`).
+pub const CADF_VIEWPORT_CLIP_NONE: u8 = 0;
+/// Viewport clip tag: references a closed planar entity (`1`).
+pub const CADF_VIEWPORT_CLIP_ENTITY_REF: u8 = 1;
+/// Viewport clip tag: inline 2D closed boundary loop (`2`).
+pub const CADF_VIEWPORT_CLIP_INLINE_LOOP: u8 = 2;
+
+/// Dimension kind tag: Linear (`0`).
+pub const CADF_DIM_KIND_LINEAR: u8 = 0;
+/// Dimension kind tag: Aligned (`1`).
+pub const CADF_DIM_KIND_ALIGNED: u8 = 1;
+/// Dimension kind tag: Angular 2-line (`2`).
+pub const CADF_DIM_KIND_ANGULAR: u8 = 2;
+/// Dimension kind tag: Angular 3-point (`3`).
+pub const CADF_DIM_KIND_ANGULAR_3P: u8 = 3;
+/// Dimension kind tag: Diameter (`4`).
+pub const CADF_DIM_KIND_DIAMETER: u8 = 4;
+/// Dimension kind tag: Radius (`5`).
+pub const CADF_DIM_KIND_RADIUS: u8 = 5;
+/// Dimension kind tag: Ordinate (`6`).
+pub const CADF_DIM_KIND_ORDINATE: u8 = 6;
+/// Dimension kind tag: ArcLength (`7`).
+pub const CADF_DIM_KIND_ARC_LENGTH: u8 = 7;
+
+/// DimStyleOverrides bitmask bit 0: `text_style_id`.
+pub const CADF_DIM_OVR_TEXT_STYLE_ID: u64 = 1 << 0;
+/// DimStyleOverrides bitmask bit 1: `text_height`.
+pub const CADF_DIM_OVR_TEXT_HEIGHT: u64 = 1 << 1;
+/// DimStyleOverrides bitmask bit 2: `arrow_size`.
+pub const CADF_DIM_OVR_ARROW_SIZE: u64 = 1 << 2;
+/// DimStyleOverrides bitmask bit 3: `ext_line_offset`.
+pub const CADF_DIM_OVR_EXT_LINE_OFFSET: u64 = 1 << 3;
+/// DimStyleOverrides bitmask bit 4: `ext_line_extend`.
+pub const CADF_DIM_OVR_EXT_LINE_EXTEND: u64 = 1 << 4;
+/// DimStyleOverrides bitmask bit 5: `text_gap`.
+pub const CADF_DIM_OVR_TEXT_GAP: u64 = 1 << 5;
+/// DimStyleOverrides bitmask bit 6: `scale_factor`.
+pub const CADF_DIM_OVR_SCALE_FACTOR: u64 = 1 << 6;
+/// DimStyleOverrides bitmask bit 7: `linear_scale`.
+pub const CADF_DIM_OVR_LINEAR_SCALE: u64 = 1 << 7;
+/// DimStyleOverrides bitmask bit 8: `tick_size`.
+pub const CADF_DIM_OVR_TICK_SIZE: u64 = 1 << 8;
+/// DimStyleOverrides bitmask bit 9: `center_mark_size`.
+pub const CADF_DIM_OVR_CENTER_MARK_SIZE: u64 = 1 << 9;
+/// DimStyleOverrides bitmask bit 10: `dim_line_color`.
+pub const CADF_DIM_OVR_DIM_LINE_COLOR: u64 = 1 << 10;
+/// DimStyleOverrides bitmask bit 11: `ext_line_color`.
+pub const CADF_DIM_OVR_EXT_LINE_COLOR: u64 = 1 << 11;
+/// DimStyleOverrides bitmask bit 12: `text_color`.
+pub const CADF_DIM_OVR_TEXT_COLOR: u64 = 1 << 12;
+/// DimStyleOverrides bitmask bit 13: `dim_line_weight`.
+pub const CADF_DIM_OVR_DIM_LINE_WEIGHT: u64 = 1 << 13;
+/// DimStyleOverrides bitmask bit 14: `ext_line_weight`.
+pub const CADF_DIM_OVR_EXT_LINE_WEIGHT: u64 = 1 << 14;
+/// DimStyleOverrides bitmask bit 15: `linear_precision`.
+pub const CADF_DIM_OVR_LINEAR_PRECISION: u64 = 1 << 15;
+/// DimStyleOverrides bitmask bit 16: `angular_precision`.
+pub const CADF_DIM_OVR_ANGULAR_PRECISION: u64 = 1 << 16;
+/// DimStyleOverrides bitmask bit 17: `linear_unit_format`.
+pub const CADF_DIM_OVR_LINEAR_UNIT_FORMAT: u64 = 1 << 17;
+/// DimStyleOverrides bitmask bit 18: `angular_unit_format`.
+pub const CADF_DIM_OVR_ANGULAR_UNIT_FORMAT: u64 = 1 << 18;
+/// DimStyleOverrides bitmask bit 19: `zero_suppression`.
+pub const CADF_DIM_OVR_ZERO_SUPPRESSION: u64 = 1 << 19;
+/// DimStyleOverrides bitmask bit 20: `angular_zero_suppression`.
+pub const CADF_DIM_OVR_ANGULAR_ZERO_SUPPRESSION: u64 = 1 << 20;
+/// DimStyleOverrides bitmask bit 21: `decimal_separator`.
+pub const CADF_DIM_OVR_DECIMAL_SEPARATOR: u64 = 1 << 21;
+/// DimStyleOverrides bitmask bit 22: `text_vertical_pos`.
+pub const CADF_DIM_OVR_TEXT_VERTICAL_POS: u64 = 1 << 22;
+/// DimStyleOverrides bitmask bit 23: `text_horizontal_pos`.
+pub const CADF_DIM_OVR_TEXT_HORIZONTAL_POS: u64 = 1 << 23;
+/// DimStyleOverrides bitmask bit 24: `text_alignment_flags`.
+pub const CADF_DIM_OVR_TEXT_ALIGNMENT_FLAGS: u64 = 1 << 24;
+/// DimStyleOverrides bitmask bit 25: `suppress_flags`.
+pub const CADF_DIM_OVR_SUPPRESS_FLAGS: u64 = 1 << 25;
+/// DimStyleOverrides bitmask bit 26: `post_fix`.
+pub const CADF_DIM_OVR_POST_FIX: u64 = 1 << 26;
+/// DimStyleOverrides bitmask bit 27: `arrow_block_1`.
+pub const CADF_DIM_OVR_ARROW_BLOCK_1: u64 = 1 << 27;
+/// DimStyleOverrides bitmask bit 28: `arrow_block_2`.
+pub const CADF_DIM_OVR_ARROW_BLOCK_2: u64 = 1 << 28;
+/// DimStyleOverrides bitmask bit 29: `dim_linetype_id`.
+pub const CADF_DIM_OVR_DIM_LINETYPE_ID: u64 = 1 << 29;
+/// DimStyleOverrides bitmask bit 30: `ext1_linetype_id`.
+pub const CADF_DIM_OVR_EXT1_LINETYPE_ID: u64 = 1 << 30;
+/// DimStyleOverrides bitmask bit 31: `ext2_linetype_id`.
+pub const CADF_DIM_OVR_EXT2_LINETYPE_ID: u64 = 1 << 31;
+
+/// Typed reference kind tag: Layer (`0`).
+pub const CADF_REF_KIND_LAYER: u8 = 0;
+/// Typed reference kind tag: Linetype (`1`).
+pub const CADF_REF_KIND_LINETYPE: u8 = 1;
+/// Typed reference kind tag: TextStyle (`2`).
+pub const CADF_REF_KIND_TEXT_STYLE: u8 = 2;
+/// Typed reference kind tag: BlockDef (`3`).
+pub const CADF_REF_KIND_BLOCK_DEF: u8 = 3;
+/// Typed reference kind tag: Entity (`4`).
+pub const CADF_REF_KIND_ENTITY: u8 = 4;
+/// Typed reference kind tag: DimStyle (`5`).
+pub const CADF_REF_KIND_DIM_STYLE: u8 = 5;
+/// Typed reference kind tag: Blob (`6`).
+pub const CADF_REF_KIND_BLOB: u8 = 6;
+/// Typed reference kind tag: Layout (`7`).
+pub const CADF_REF_KIND_LAYOUT: u8 = 7;
+/// Typed reference kind tag: TableStyle (`8`, v0.2).
+pub const CADF_REF_KIND_TABLE_STYLE: u8 = 8;
+/// Typed reference kind tag: MLeaderStyle (`9`, v0.2).
+pub const CADF_REF_KIND_MLEADER_STYLE: u8 = 9;
+
+/// MLeader content kind tag: None (`0`).
+pub const CADF_MLEADER_CONTENT_NONE: u8 = 0;
+/// MLeader content kind tag: MText (`1`).
+pub const CADF_MLEADER_CONTENT_MTEXT: u8 = 1;
+/// MLeader content kind tag: Block (`2`).
+pub const CADF_MLEADER_CONTENT_BLOCK: u8 = 2;
+
+/// Table cell content kind tag: Empty (`0`).
+pub const CADF_TABLE_CELL_EMPTY: u8 = 0;
+/// Table cell content kind tag: Text (`1`).
+pub const CADF_TABLE_CELL_TEXT: u8 = 1;
+/// Table cell content kind tag: Block (`2`).
+pub const CADF_TABLE_CELL_BLOCK: u8 = 2;
+
+/// Associative sub-element tag: WholeEntity (`0`).
+pub const CADF_SUB_ELEMENT_WHOLE_ENTITY: u8 = 0;
+/// Associative sub-element tag: Vertex (`1`).
+pub const CADF_SUB_ELEMENT_VERTEX: u8 = 1;
+/// Associative sub-element tag: Edge (`2`).
+pub const CADF_SUB_ELEMENT_EDGE: u8 = 2;
+/// Associative sub-element tag: ArcCenter (`3`).
+pub const CADF_SUB_ELEMENT_ARC_CENTER: u8 = 3;
+/// Associative sub-element tag: ArcStart (`4`).
+pub const CADF_SUB_ELEMENT_ARC_START: u8 = 4;
+/// Associative sub-element tag: ArcEnd (`5`).
+pub const CADF_SUB_ELEMENT_ARC_END: u8 = 5;
+/// Associative sub-element tag: Midpoint (`6`).
+pub const CADF_SUB_ELEMENT_MIDPOINT: u8 = 6;
+/// Associative sub-element tag: Custom (`7`).
+pub const CADF_SUB_ELEMENT_CUSTOM: u8 = 7;
 
 const _: () = {
     assert!(CADF_ENTITY_FLAG_VISIBLE == ENTITY_FLAG_VISIBLE);
     assert!(CADF_ENTITY_FLAG_BY_LAYER == ENTITY_FLAG_BY_LAYER);
     assert!(CADF_ENTITY_FLAG_BY_BLOCK == ENTITY_FLAG_BY_BLOCK);
+    assert!(CADF_ENTITY_FLAG_STALE_ASSOCIATIVITY == ENTITY_FLAG_STALE_ASSOCIATIVITY);
     assert!(CADF_CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED == CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED);
     assert!(CADF_CUSTOM_ENTITY_FLAG_INVALIDATED == CUSTOM_ENTITY_FLAG_INVALIDATED);
+    assert!(CADF_CUSTOM_ENTITY_FLAG_UNBOUNDED == CUSTOM_ENTITY_FLAG_UNBOUNDED);
     assert!(CADF_EXTENSION_FLAG_STALE_BINDING == EXTENSION_FLAG_STALE_BINDING);
+    assert!(CADF_VIEWPORT_FLAG_ON == VIEWPORT_FLAG_ON);
+    assert!(CADF_VIEWPORT_FLAG_LOCKED == VIEWPORT_FLAG_LOCKED);
+    assert!(CADF_VIEWPORT_FLAG_PERSPECTIVE == VIEWPORT_FLAG_PERSPECTIVE);
+    assert!(CADF_VIEWPORT_FLAG_FRONT_CLIP == VIEWPORT_FLAG_FRONT_CLIP);
+    assert!(CADF_VIEWPORT_FLAG_BACK_CLIP == VIEWPORT_FLAG_BACK_CLIP);
+    assert!(CADF_VIEWPORT_FLAG_UCS_FOLLOW == VIEWPORT_FLAG_UCS_FOLLOW);
+    assert!(CADF_VIEWPORT_FLAG_NON_RECT_CLIP == VIEWPORT_FLAG_NON_RECT_CLIP);
+    assert!(CADF_DIM_OVR_TEXT_STYLE_ID == DIM_OVR_TEXT_STYLE_ID);
+    assert!(CADF_DIM_OVR_EXT2_LINETYPE_ID == DIM_OVR_EXT2_LINETYPE_ID);
+    assert!(CADF_REF_KIND_TABLE_STYLE == RefKind::TableStyle.to_u8());
+    assert!(CADF_REF_KIND_MLEADER_STYLE == RefKind::MLeaderStyle.to_u8());
 };
 
 /// Space classification tag: ModelSpace (`0`).
@@ -85,6 +272,20 @@ pub const CADF_ENTITY_KIND_TEXT: u8 = 10;
 pub const CADF_ENTITY_KIND_MTEXT: u8 = 11;
 /// Entity kind tag: BlockInsert (`12`).
 pub const CADF_ENTITY_KIND_BLOCK_INSERT: u8 = 12;
+/// Entity kind tag: Dimension (`13`, v0.2).
+pub const CADF_ENTITY_KIND_DIMENSION: u8 = 13;
+/// Entity kind tag: Viewport (`14`, v0.2).
+pub const CADF_ENTITY_KIND_VIEWPORT: u8 = 14;
+/// Entity kind tag: Ray (`15`, v0.2).
+pub const CADF_ENTITY_KIND_RAY: u8 = 15;
+/// Entity kind tag: XLine (`16`, v0.2).
+pub const CADF_ENTITY_KIND_XLINE: u8 = 16;
+/// Entity kind tag: Leader (`17`, v0.2).
+pub const CADF_ENTITY_KIND_LEADER: u8 = 17;
+/// Entity kind tag: MLeader (`18`, v0.2).
+pub const CADF_ENTITY_KIND_MLEADER: u8 = 18;
+/// Entity kind tag: Table (`19`, v0.2).
+pub const CADF_ENTITY_KIND_TABLE: u8 = 19;
 
 /// Color tag: inherit from layer (`0`).
 pub const CADF_COLOR_BY_LAYER: u8 = 0;
@@ -1153,4 +1354,1098 @@ pub(crate) unsafe fn read_extrusions(
         out.push(if flags[i] { Some(normals[i]) } else { None });
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// CADF v0.2 Extended Style Table Structs (ABI v2)
+// ---------------------------------------------------------------------------
+
+/// Dimension style table entry descriptor (`struct_size` MUST equal `sizeof(CadfDimStyleInfo)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfDimStyleInfo {
+    /// Must be set to `sizeof(CadfDimStyleInfo)`.
+    pub struct_size: usize,
+    /// Unique dimension style identifier.
+    pub id: u32,
+    /// Borrowed UTF-8 style name.
+    pub name: CadfStrView,
+    /// Referenced text style identifier.
+    pub text_style_id: u32,
+    /// Whether `dim_linetype_id` is set.
+    pub has_dim_linetype_id: bool,
+    /// Optional dimension line linetype identifier.
+    pub dim_linetype_id: u32,
+    /// Whether `ext1_linetype_id` is set.
+    pub has_ext1_linetype_id: bool,
+    /// Optional first extension line linetype identifier.
+    pub ext1_linetype_id: u32,
+    /// Whether `ext2_linetype_id` is set.
+    pub has_ext2_linetype_id: bool,
+    /// Optional second extension line linetype identifier.
+    pub ext2_linetype_id: u32,
+    /// Whether `arrow_block_1` is set.
+    pub has_arrow_block_1: bool,
+    /// Optional first arrowhead block identifier.
+    pub arrow_block_1: u32,
+    /// Whether `arrow_block_2` is set.
+    pub has_arrow_block_2: bool,
+    /// Optional second arrowhead block identifier.
+    pub arrow_block_2: u32,
+    /// Whether `leader_arrow_block` is set.
+    pub has_leader_arrow_block: bool,
+    /// Optional leader arrowhead block identifier.
+    pub leader_arrow_block: u32,
+    /// Dimension text height (`DIMTXT`, `> 0.0`).
+    pub text_height: f64,
+    /// Arrowhead size (`DIMASZ`, `>= 0.0`).
+    pub arrow_size: f64,
+    /// Extension line offset (`DIMEXO`, `>= 0.0`).
+    pub ext_line_offset: f64,
+    /// Extension line extend (`DIMEXE`, `>= 0.0`).
+    pub ext_line_extend: f64,
+    /// Gap around dimension text (`DIMGAP`).
+    pub text_gap: f64,
+    /// Overall dimension scale factor (`DIMSCALE`, `>= 0.0`).
+    pub scale_factor: f64,
+    /// Linear measurement scale factor (`DIMLFAC`, `!= 0.0`).
+    pub linear_scale: f64,
+    /// Architectural tick size (`DIMTSZ`, `>= 0.0`).
+    pub tick_size: f64,
+    /// Center mark size (`DIMCEN`).
+    pub center_mark_size: f64,
+    /// Baseline dimension line spacing (`DIMDLI`, `>= 0.0`).
+    pub dim_line_increment: f64,
+    /// Rounding increment (`DIMRND`, `>= 0.0`).
+    pub rounding: f64,
+    /// Dimension line color (`DIMCLRD`).
+    pub dim_line_color: CadfColor,
+    /// Extension line color (`DIMCLRE`).
+    pub ext_line_color: CadfColor,
+    /// Dimension text color (`DIMCLRT`).
+    pub text_color: CadfColor,
+    /// Dimension line weight (`DIMLWD`).
+    pub dim_line_weight: i16,
+    /// Extension line weight (`DIMLWE`).
+    pub ext_line_weight: i16,
+    /// Linear decimal precision (`DIMDEC`, `0..=12`).
+    pub linear_precision: u8,
+    /// Angular decimal precision (`DIMADEC`, `0..=12`).
+    pub angular_precision: u8,
+    /// Linear unit format (`DIMLUNIT`).
+    pub linear_unit_format: u8,
+    /// Angular unit format (`DIMAUNIT`).
+    pub angular_unit_format: u8,
+    /// Linear zero suppression flags (`DIMZIN`).
+    pub zero_suppression: u8,
+    /// Angular zero suppression flags (`DIMAZIN`).
+    pub angular_zero_suppression: u8,
+    /// Decimal separator byte (`DIMDSEP`).
+    pub decimal_separator: u8,
+    /// Text vertical placement (`DIMTAD`).
+    pub text_vertical_pos: u8,
+    /// Text horizontal placement (`DIMJUST`).
+    pub text_horizontal_pos: u8,
+    /// Text alignment flags (`DIMTIH`/`DIMTOH`).
+    pub text_alignment_flags: u8,
+    /// Suppression flags (`DIMSD1`/`DIMSD2`/`DIMSE1`/`DIMSE2`).
+    pub suppress_flags: u8,
+    /// Prefix/suffix template (`DIMPOST`).
+    pub post_fix: CadfStrView,
+    /// Whether alternate units are enabled (`DIMALT`).
+    pub alt_units_enabled: bool,
+    /// Alternate units multiplier (`DIMALTF`, `> 0.0`).
+    pub alt_scale: f64,
+    /// Alternate units decimal precision (`DIMALTD`, `0..=12`).
+    pub alt_precision: u8,
+    /// Alternate units prefix/suffix template (`DIMAPOST`).
+    pub alt_post_fix: CadfStrView,
+}
+
+/// Multi-leader style table entry descriptor (`struct_size` MUST equal `sizeof(CadfMLeaderStyleInfo)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfMLeaderStyleInfo {
+    /// Must be set to `sizeof(CadfMLeaderStyleInfo)`.
+    pub struct_size: usize,
+    /// Unique multi-leader style identifier.
+    pub id: u32,
+    /// Borrowed UTF-8 style name.
+    pub name: CadfStrView,
+    /// Referenced text style identifier.
+    pub text_style_id: u32,
+    /// Whether `arrow_block_id` is set.
+    pub has_arrow_block_id: bool,
+    /// Optional arrowhead block identifier.
+    pub arrow_block_id: u32,
+    /// Whether `content_block_id` is set.
+    pub has_content_block_id: bool,
+    /// Optional content block identifier.
+    pub content_block_id: u32,
+    /// Whether `leader_linetype_id` is set.
+    pub has_leader_linetype_id: bool,
+    /// Optional leader line linetype identifier.
+    pub leader_linetype_id: u32,
+    /// Leader line color.
+    pub leader_color: CadfColor,
+    /// Text content color.
+    pub text_color: CadfColor,
+    /// Leader lineweight.
+    pub leader_lineweight: i16,
+    /// Leader type (`0 = None`, `1 = Straight`, `2 = Spline`).
+    pub leader_type: u8,
+    /// Content type (`0 = None`, `1 = Block`, `2 = MText`).
+    pub content_type: u8,
+    /// Arrowhead size (`>= 0.0`).
+    pub arrow_size: f64,
+    /// MText height (`> 0.0`).
+    pub text_height: f64,
+    /// Dogleg length (`>= 0.0`).
+    pub dogleg_length: f64,
+    /// Landing gap (`>= 0.0`).
+    pub landing_gap: f64,
+    /// Whether landing is enabled.
+    pub enable_landing: bool,
+    /// Whether dogleg is enabled.
+    pub enable_dogleg: bool,
+    /// Overall multi-leader scale (`> 0.0`).
+    pub scale: f64,
+}
+
+/// Table style table entry descriptor (`struct_size` MUST equal `sizeof(CadfTableStyleInfo)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfTableStyleInfo {
+    /// Must be set to `sizeof(CadfTableStyleInfo)`.
+    pub struct_size: usize,
+    /// Unique table style identifier.
+    pub id: u32,
+    /// Borrowed UTF-8 style name.
+    pub name: CadfStrView,
+    /// Default cell text style identifier.
+    pub text_style_id: u32,
+    /// Flow direction (`0 = Down`, `1 = Up`).
+    pub flow_direction: u8,
+    /// Horizontal cell margin (`>= 0.0`).
+    pub horizontal_cell_margin: f64,
+    /// Vertical cell margin (`>= 0.0`).
+    pub vertical_cell_margin: f64,
+    /// Whether title row is suppressed.
+    pub title_suppressed: bool,
+    /// Whether header row is suppressed.
+    pub header_suppressed: bool,
+    /// Title row text height (`> 0.0`).
+    pub title_text_height: f64,
+    /// Header row text height (`> 0.0`).
+    pub header_text_height: f64,
+    /// Data row text height (`> 0.0`).
+    pub data_text_height: f64,
+    /// Grid border color.
+    pub grid_color: CadfColor,
+    /// Default text color.
+    pub text_color: CadfColor,
+    /// Whether `fill_color` is set.
+    pub has_fill_color: bool,
+    /// Optional default cell background fill color.
+    pub fill_color: CadfColor,
+}
+
+// ---------------------------------------------------------------------------
+// CADF v0.2 Entity Helper & SoA Batch Structs (ABI v2)
+// ---------------------------------------------------------------------------
+
+/// Flat C-ABI representation of [`cadf::DimStyleOverrides`].
+///
+/// Only fields whose corresponding bit in `mask` (`CADF_DIM_OVR_*`) is set are active.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfDimStyleOverrides {
+    /// Bitmask of overridden fields (`bits 0..=31`; `0` means no overrides).
+    pub mask: u64,
+    /// Bit 0: overridden text style identifier.
+    pub text_style_id: u32,
+    /// Bit 1: overridden text height (`> 0.0`).
+    pub text_height: f64,
+    /// Bit 2: overridden arrow size (`>= 0.0`).
+    pub arrow_size: f64,
+    /// Bit 3: overridden extension line offset (`>= 0.0`).
+    pub ext_line_offset: f64,
+    /// Bit 4: overridden extension line extend (`>= 0.0`).
+    pub ext_line_extend: f64,
+    /// Bit 5: overridden text gap.
+    pub text_gap: f64,
+    /// Bit 6: overridden overall scale factor (`>= 0.0`).
+    pub scale_factor: f64,
+    /// Bit 7: overridden linear scale (`!= 0.0`).
+    pub linear_scale: f64,
+    /// Bit 8: overridden tick size (`>= 0.0`).
+    pub tick_size: f64,
+    /// Bit 9: overridden center mark size.
+    pub center_mark_size: f64,
+    /// Bit 10: overridden dimension line color.
+    pub dim_line_color: CadfColor,
+    /// Bit 11: overridden extension line color.
+    pub ext_line_color: CadfColor,
+    /// Bit 12: overridden text color.
+    pub text_color: CadfColor,
+    /// Bit 13: overridden dimension line weight.
+    pub dim_line_weight: i16,
+    /// Bit 14: overridden extension line weight.
+    pub ext_line_weight: i16,
+    /// Bit 15: overridden linear precision (`0..=12`).
+    pub linear_precision: u8,
+    /// Bit 16: overridden angular precision (`0..=12`).
+    pub angular_precision: u8,
+    /// Bit 17: overridden linear unit format.
+    pub linear_unit_format: u8,
+    /// Bit 18: overridden angular unit format.
+    pub angular_unit_format: u8,
+    /// Bit 19: overridden linear zero suppression.
+    pub zero_suppression: u8,
+    /// Bit 20: overridden angular zero suppression.
+    pub angular_zero_suppression: u8,
+    /// Bit 21: overridden decimal separator byte.
+    pub decimal_separator: u8,
+    /// Bit 22: overridden text vertical position.
+    pub text_vertical_pos: u8,
+    /// Bit 23: overridden text horizontal position.
+    pub text_horizontal_pos: u8,
+    /// Bit 24: overridden text alignment flags.
+    pub text_alignment_flags: u8,
+    /// Bit 25: overridden suppress flags.
+    pub suppress_flags: u8,
+    /// Bit 26: overridden prefix/suffix template (`DIMPOST`).
+    pub post_fix: CadfStrView,
+    /// Bit 27: whether `arrow_block_1` is `Some`.
+    pub has_arrow_block_1: bool,
+    /// Bit 27: overridden first arrow block identifier.
+    pub arrow_block_1: u32,
+    /// Bit 28: whether `arrow_block_2` is `Some`.
+    pub has_arrow_block_2: bool,
+    /// Bit 28: overridden second arrow block identifier.
+    pub arrow_block_2: u32,
+    /// Bit 29: whether `dim_linetype_id` is `Some`.
+    pub has_dim_linetype_id: bool,
+    /// Bit 29: overridden dimension line linetype identifier.
+    pub dim_linetype_id: u32,
+    /// Bit 30: whether `ext1_linetype_id` is `Some`.
+    pub has_ext1_linetype_id: bool,
+    /// Bit 30: overridden first extension line linetype identifier.
+    pub ext1_linetype_id: u32,
+    /// Bit 31: whether `ext2_linetype_id` is `Some`.
+    pub has_ext2_linetype_id: bool,
+    /// Bit 31: overridden second extension line linetype identifier.
+    pub ext2_linetype_id: u32,
+}
+
+impl CadfDimStyleOverrides {
+    /// Returns a zeroed empty [`CadfDimStyleOverrides`] (`mask == 0`).
+    #[must_use]
+    pub const fn empty() -> Self {
+        let by_block = CadfColor::from_cadf(Color::ByBlock);
+        Self {
+            mask: 0,
+            text_style_id: 0,
+            text_height: 2.5,
+            arrow_size: 2.5,
+            ext_line_offset: 0.625,
+            ext_line_extend: 1.25,
+            text_gap: 0.625,
+            scale_factor: 1.0,
+            linear_scale: 1.0,
+            tick_size: 0.0,
+            center_mark_size: 2.5,
+            dim_line_color: by_block,
+            ext_line_color: by_block,
+            text_color: by_block,
+            dim_line_weight: -2,
+            ext_line_weight: -2,
+            linear_precision: 2,
+            angular_precision: 0,
+            linear_unit_format: 2,
+            angular_unit_format: 0,
+            zero_suppression: 8,
+            angular_zero_suppression: 0,
+            decimal_separator: b'.',
+            text_vertical_pos: 1,
+            text_horizontal_pos: 0,
+            text_alignment_flags: 0,
+            suppress_flags: 0,
+            post_fix: CadfStrView::empty(),
+            has_arrow_block_1: false,
+            arrow_block_1: 0,
+            has_arrow_block_2: false,
+            arrow_block_2: 0,
+            has_dim_linetype_id: false,
+            dim_linetype_id: 0,
+            has_ext1_linetype_id: false,
+            ext1_linetype_id: 0,
+            has_ext2_linetype_id: false,
+            ext2_linetype_id: 0,
+        }
+    }
+
+    /// Converts from [`cadf::DimStyleOverrides`] borrowing `post_fix` from `strings`.
+    #[must_use]
+    pub fn from_cadf(ovr: &DimStyleOverrides, strings: &StringPool) -> Self {
+        if ovr.mask == 0 {
+            return Self::empty();
+        }
+        let Some(v) = ovr.values.as_deref() else {
+            return Self::empty();
+        };
+        let post_fix = if (ovr.mask & DIM_OVR_POST_FIX) != 0 {
+            CadfStrView::from_str(strings.get(v.post_fix).unwrap_or(""))
+        } else {
+            CadfStrView::empty()
+        };
+        Self {
+            mask: ovr.mask,
+            text_style_id: v.text_style_id.0,
+            text_height: v.text_height,
+            arrow_size: v.arrow_size,
+            ext_line_offset: v.ext_line_offset,
+            ext_line_extend: v.ext_line_extend,
+            text_gap: v.text_gap,
+            scale_factor: v.scale_factor,
+            linear_scale: v.linear_scale,
+            tick_size: v.tick_size,
+            center_mark_size: v.center_mark_size,
+            dim_line_color: CadfColor::from_cadf(v.dim_line_color),
+            ext_line_color: CadfColor::from_cadf(v.ext_line_color),
+            text_color: CadfColor::from_cadf(v.text_color),
+            dim_line_weight: v.dim_line_weight,
+            ext_line_weight: v.ext_line_weight,
+            linear_precision: v.linear_precision,
+            angular_precision: v.angular_precision,
+            linear_unit_format: v.linear_unit_format,
+            angular_unit_format: v.angular_unit_format,
+            zero_suppression: v.zero_suppression,
+            angular_zero_suppression: v.angular_zero_suppression,
+            decimal_separator: v.decimal_separator,
+            text_vertical_pos: v.text_vertical_pos,
+            text_horizontal_pos: v.text_horizontal_pos,
+            text_alignment_flags: v.text_alignment_flags,
+            suppress_flags: v.suppress_flags,
+            post_fix,
+            has_arrow_block_1: v.arrow_block_1.is_some(),
+            arrow_block_1: v.arrow_block_1.map_or(0, |id| id.0),
+            has_arrow_block_2: v.arrow_block_2.is_some(),
+            arrow_block_2: v.arrow_block_2.map_or(0, |id| id.0),
+            has_dim_linetype_id: v.dim_linetype_id.is_some(),
+            dim_linetype_id: v.dim_linetype_id.map_or(0, |id| id.0),
+            has_ext1_linetype_id: v.ext1_linetype_id.is_some(),
+            ext1_linetype_id: v.ext1_linetype_id.map_or(0, |id| id.0),
+            has_ext2_linetype_id: v.ext2_linetype_id.is_some(),
+            ext2_linetype_id: v.ext2_linetype_id.map_or(0, |id| id.0),
+        }
+    }
+
+    /// Converts into validated [`cadf::DimStyleOverrides`], interning `post_fix` if bit 26 is set.
+    ///
+    /// # Safety
+    /// If bit 26 (`CADF_DIM_OVR_POST_FIX`) is set, `self.post_fix` must be a valid UTF-8 view.
+    pub(crate) unsafe fn to_cadf(self, strings: &mut StringPool) -> FfiResult<DimStyleOverrides> {
+        if self.mask == 0 {
+            return Ok(DimStyleOverrides::empty());
+        }
+        let mut vals = DimStyleOverrideValues::default();
+        let m = self.mask;
+        if (m & DIM_OVR_TEXT_STYLE_ID) != 0 {
+            vals.text_style_id = TextStyleId(self.text_style_id);
+        }
+        if (m & DIM_OVR_TEXT_HEIGHT) != 0 {
+            vals.text_height = self.text_height;
+        }
+        if (m & DIM_OVR_ARROW_SIZE) != 0 {
+            vals.arrow_size = self.arrow_size;
+        }
+        if (m & DIM_OVR_EXT_LINE_OFFSET) != 0 {
+            vals.ext_line_offset = self.ext_line_offset;
+        }
+        if (m & DIM_OVR_EXT_LINE_EXTEND) != 0 {
+            vals.ext_line_extend = self.ext_line_extend;
+        }
+        if (m & DIM_OVR_TEXT_GAP) != 0 {
+            vals.text_gap = self.text_gap;
+        }
+        if (m & DIM_OVR_SCALE_FACTOR) != 0 {
+            vals.scale_factor = self.scale_factor;
+        }
+        if (m & DIM_OVR_LINEAR_SCALE) != 0 {
+            vals.linear_scale = self.linear_scale;
+        }
+        if (m & DIM_OVR_TICK_SIZE) != 0 {
+            vals.tick_size = self.tick_size;
+        }
+        if (m & DIM_OVR_CENTER_MARK_SIZE) != 0 {
+            vals.center_mark_size = self.center_mark_size;
+        }
+        if (m & DIM_OVR_DIM_LINE_COLOR) != 0 {
+            vals.dim_line_color = self.dim_line_color.to_cadf()?;
+        }
+        if (m & DIM_OVR_EXT_LINE_COLOR) != 0 {
+            vals.ext_line_color = self.ext_line_color.to_cadf()?;
+        }
+        if (m & DIM_OVR_TEXT_COLOR) != 0 {
+            vals.text_color = self.text_color.to_cadf()?;
+        }
+        if (m & DIM_OVR_DIM_LINE_WEIGHT) != 0 {
+            vals.dim_line_weight = self.dim_line_weight;
+        }
+        if (m & DIM_OVR_EXT_LINE_WEIGHT) != 0 {
+            vals.ext_line_weight = self.ext_line_weight;
+        }
+        if (m & DIM_OVR_LINEAR_PRECISION) != 0 {
+            vals.linear_precision = self.linear_precision;
+        }
+        if (m & DIM_OVR_ANGULAR_PRECISION) != 0 {
+            vals.angular_precision = self.angular_precision;
+        }
+        if (m & DIM_OVR_LINEAR_UNIT_FORMAT) != 0 {
+            vals.linear_unit_format = self.linear_unit_format;
+        }
+        if (m & DIM_OVR_ANGULAR_UNIT_FORMAT) != 0 {
+            vals.angular_unit_format = self.angular_unit_format;
+        }
+        if (m & DIM_OVR_ZERO_SUPPRESSION) != 0 {
+            vals.zero_suppression = self.zero_suppression;
+        }
+        if (m & DIM_OVR_ANGULAR_ZERO_SUPPRESSION) != 0 {
+            vals.angular_zero_suppression = self.angular_zero_suppression;
+        }
+        if (m & DIM_OVR_DECIMAL_SEPARATOR) != 0 {
+            vals.decimal_separator = self.decimal_separator;
+        }
+        if (m & DIM_OVR_TEXT_VERTICAL_POS) != 0 {
+            vals.text_vertical_pos = self.text_vertical_pos;
+        }
+        if (m & DIM_OVR_TEXT_HORIZONTAL_POS) != 0 {
+            vals.text_horizontal_pos = self.text_horizontal_pos;
+        }
+        if (m & DIM_OVR_TEXT_ALIGNMENT_FLAGS) != 0 {
+            vals.text_alignment_flags = self.text_alignment_flags;
+        }
+        if (m & DIM_OVR_SUPPRESS_FLAGS) != 0 {
+            vals.suppress_flags = self.suppress_flags;
+        }
+        if (m & DIM_OVR_POST_FIX) != 0 {
+            // SAFETY: caller guarantees valid UTF-8 view when bit 26 is set.
+            let s = unsafe { self.post_fix.as_str("overrides.post_fix")? };
+            vals.post_fix = strings.intern(s).map_err(FfiError::from)?;
+        }
+        if (m & DIM_OVR_ARROW_BLOCK_1) != 0 {
+            vals.arrow_block_1 = self
+                .has_arrow_block_1
+                .then_some(BlockId(self.arrow_block_1));
+        }
+        if (m & DIM_OVR_ARROW_BLOCK_2) != 0 {
+            vals.arrow_block_2 = self
+                .has_arrow_block_2
+                .then_some(BlockId(self.arrow_block_2));
+        }
+        if (m & DIM_OVR_DIM_LINETYPE_ID) != 0 {
+            vals.dim_linetype_id = self
+                .has_dim_linetype_id
+                .then_some(LinetypeId(self.dim_linetype_id));
+        }
+        if (m & DIM_OVR_EXT1_LINETYPE_ID) != 0 {
+            vals.ext1_linetype_id = self
+                .has_ext1_linetype_id
+                .then_some(LinetypeId(self.ext1_linetype_id));
+        }
+        if (m & DIM_OVR_EXT2_LINETYPE_ID) != 0 {
+            vals.ext2_linetype_id = self
+                .has_ext2_linetype_id
+                .then_some(LinetypeId(self.ext2_linetype_id));
+        }
+        let out = DimStyleOverrides {
+            mask: m,
+            values: Some(Box::new(vals)),
+        };
+        out.validate().map_err(FfiError::from)?;
+        Ok(out)
+    }
+}
+
+/// C-ABI associative anchor record for `Dimension`, `Leader`, and `MLeader`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfAssociativeAnchor {
+    /// Target entity identifier (nonzero).
+    pub target_id: u64,
+    /// Sub-element kind tag (`CADF_SUB_ELEMENT_*`).
+    pub sub_element_kind: u8,
+    /// Custom sub-element kind (used only when `sub_element_kind == CADF_SUB_ELEMENT_CUSTOM`).
+    pub sub_element_custom_kind: u16,
+    /// Sub-element index (used for `Vertex`, `Edge`, `Midpoint`, `Custom`).
+    pub sub_element_index: u32,
+    /// Canonical `xxHash3-64` fingerprint of target entity.
+    pub target_fingerprint: u64,
+}
+
+impl CadfAssociativeAnchor {
+    /// Converts from [`cadf::AssociativeAnchor`].
+    #[must_use]
+    pub const fn from_cadf(a: AssociativeAnchor) -> Self {
+        let (kind, custom_kind, index) = match a.sub_element {
+            SubElementRef::WholeEntity => (CADF_SUB_ELEMENT_WHOLE_ENTITY, 0, 0),
+            SubElementRef::Vertex(i) => (CADF_SUB_ELEMENT_VERTEX, 0, i),
+            SubElementRef::Edge(i) => (CADF_SUB_ELEMENT_EDGE, 0, i),
+            SubElementRef::ArcCenter => (CADF_SUB_ELEMENT_ARC_CENTER, 0, 0),
+            SubElementRef::ArcStart => (CADF_SUB_ELEMENT_ARC_START, 0, 0),
+            SubElementRef::ArcEnd => (CADF_SUB_ELEMENT_ARC_END, 0, 0),
+            SubElementRef::Midpoint(i) => (CADF_SUB_ELEMENT_MIDPOINT, 0, i),
+            SubElementRef::Custom { kind, index } => (CADF_SUB_ELEMENT_CUSTOM, kind, index),
+        };
+        Self {
+            target_id: a.target_id.0,
+            sub_element_kind: kind,
+            sub_element_custom_kind: custom_kind,
+            sub_element_index: index,
+            target_fingerprint: a.target_fingerprint,
+        }
+    }
+
+    /// Converts into validated [`cadf::AssociativeAnchor`].
+    pub(crate) fn to_cadf(self) -> FfiResult<AssociativeAnchor> {
+        let sub_element = match self.sub_element_kind {
+            CADF_SUB_ELEMENT_WHOLE_ENTITY => SubElementRef::WholeEntity,
+            CADF_SUB_ELEMENT_VERTEX => SubElementRef::Vertex(self.sub_element_index),
+            CADF_SUB_ELEMENT_EDGE => SubElementRef::Edge(self.sub_element_index),
+            CADF_SUB_ELEMENT_ARC_CENTER => SubElementRef::ArcCenter,
+            CADF_SUB_ELEMENT_ARC_START => SubElementRef::ArcStart,
+            CADF_SUB_ELEMENT_ARC_END => SubElementRef::ArcEnd,
+            CADF_SUB_ELEMENT_MIDPOINT => SubElementRef::Midpoint(self.sub_element_index),
+            CADF_SUB_ELEMENT_CUSTOM => SubElementRef::Custom {
+                kind: self.sub_element_custom_kind,
+                index: self.sub_element_index,
+            },
+            other => {
+                return Err(FfiError::invalid_arg(format!(
+                    "invalid sub_element_kind: {other}"
+                )));
+            }
+        };
+        Ok(AssociativeAnchor {
+            target_id: EntityId::new(self.target_id).map_err(FfiError::from)?,
+            sub_element,
+            target_fingerprint: self.target_fingerprint,
+        })
+    }
+}
+
+/// Per-entity associative binding header indexing into a flat `CadfAssociativeAnchor` slice.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfAssociativeBindingHeader {
+    /// Whether this entity has an [`cadf::AssociativeBinding`].
+    pub has_binding: bool,
+    /// On-delete policy (`0..=2`).
+    pub on_delete: u8,
+    /// On-target-modify policy (`0..=2`).
+    pub on_target_modify: u8,
+    /// Start index into `assoc_anchors`.
+    pub anchor_offset: u32,
+    /// Number of anchors for this entity.
+    pub anchor_count: u32,
+}
+
+impl CadfAssociativeBindingHeader {
+    /// Empty associative header (`has_binding = false`).
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            has_binding: false,
+            on_delete: 0,
+            on_target_modify: 0,
+            anchor_offset: 0,
+            anchor_count: 0,
+        }
+    }
+
+    /// Converts into `Option<AssociativeBinding>` slicing `anchors`.
+    pub(crate) fn to_cadf(
+        self,
+        anchors: &[CadfAssociativeAnchor],
+    ) -> FfiResult<Option<AssociativeBinding>> {
+        if !self.has_binding {
+            return Ok(None);
+        }
+        let start = self.anchor_offset as usize;
+        let end = start
+            .checked_add(self.anchor_count as usize)
+            .ok_or_else(|| FfiError::invalid_arg("associative anchor range overflow"))?;
+        if end > anchors.len() {
+            return Err(FfiError::invalid_arg(
+                "associative anchor range out of bounds",
+            ));
+        }
+        let mut out_anchors = Vec::with_capacity(self.anchor_count as usize);
+        for a in &anchors[start..end] {
+            out_anchors.push(a.to_cadf()?);
+        }
+        let binding = AssociativeBinding {
+            anchors: out_anchors,
+            on_delete: OnDeletePolicy::from_u8(self.on_delete).map_err(FfiError::from)?,
+            on_target_modify: OnTargetModifyPolicy::from_u8(self.on_target_modify)
+                .map_err(FfiError::from)?,
+        };
+        binding.validate().map_err(FfiError::from)?;
+        Ok(Some(binding))
+    }
+}
+
+/// SoA batch of `Dimension` entities (v0.2, `CADF_ENTITY_KIND_DIMENSION = 13`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfDimensionBatch {
+    /// Number of `Dimension` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// Dimension style ID array of length `count`.
+    pub dim_style_ids: *const u32,
+    /// Optional per-entity overrides array of length `count` (`NULL` = no overrides).
+    pub overrides: *const CadfDimStyleOverrides,
+    /// Dimension kind tag array (`CADF_DIM_KIND_*`) of length `count`.
+    pub kinds: *const u8,
+    /// First WCS 3D definition point per dimension (length `count`).
+    pub p1: *const [f64; 3],
+    /// Second WCS 3D definition point per dimension (length `count`).
+    pub p2: *const [f64; 3],
+    /// Third WCS 3D definition point per dimension (length `count`).
+    pub p3: *const [f64; 3],
+    /// Fourth WCS 3D definition point per dimension (length `count`; `NULL` allowed if unused).
+    pub p4: *const [f64; 3],
+    /// Fifth WCS 3D definition point per dimension (length `count`; `NULL` allowed if unused).
+    pub p5: *const [f64; 3],
+    /// First scalar (`rotation` for Linear, `leader_length` for Diameter/Radius; length `count`).
+    pub scalar1: *const f64,
+    /// Second scalar (`oblique_angle` for Linear/Aligned; length `count`).
+    pub scalar2: *const f64,
+    /// Boolean kind flag (`is_x_datum` for Ordinate, `is_partial` for ArcLength; length `count`).
+    pub kind_flags: *const bool,
+    /// Optional flag array indicating `text_midpoints[i]` is set (`NULL` = all `None`).
+    pub has_text_midpoint: *const bool,
+    /// WCS text midpoint array of length `count`.
+    pub text_midpoints: *const [f64; 3],
+    /// Optional flag array indicating `text_overrides[i]` is set (`NULL` = all `None`).
+    pub has_text_override: *const bool,
+    /// Borrowed UTF-8 text override array of length `count`.
+    pub text_overrides: *const CadfStrView,
+    /// Text rotation in OCS radians (length `count`).
+    pub text_rotations: *const f64,
+    /// Attachment point (`1..=9`, length `count`).
+    pub attachment_points: *const u8,
+    /// Optional flag array indicating `actual_measurements[i]` is set (`NULL` = all `None`).
+    pub has_actual_measurement: *const bool,
+    /// Cached actual measurement values (length `count`).
+    pub actual_measurements: *const f64,
+    /// Optional flag array indicating `assoc_block_ids[i]` is set (`NULL` = all `None`).
+    pub has_assoc_block_id: *const bool,
+    /// Associative anonymous dimension block IDs (length `count`).
+    pub assoc_block_ids: *const u32,
+    /// Optional associative binding headers of length `count` (`NULL` = none).
+    pub associatives: *const CadfAssociativeBindingHeader,
+    /// Flat associative anchor array (`NULL` allowed when `assoc_anchors_len == 0`).
+    pub assoc_anchors: *const CadfAssociativeAnchor,
+    /// Total length of `assoc_anchors`.
+    pub assoc_anchors_len: usize,
+    /// Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    pub has_extrusion: *const bool,
+    /// Optional extrusion normal array of length `count`.
+    pub extrusions: *const [f64; 3],
+}
+
+/// Per-viewport layer override entry.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfViewportLayerOverride {
+    /// Overridden layer identifier.
+    pub layer_id: u32,
+    /// Whether the layer is frozen in this viewport.
+    pub frozen: bool,
+    /// Whether `color` override is set.
+    pub has_color: bool,
+    /// Optional per-viewport layer color override.
+    pub color: CadfColor,
+    /// Whether `linetype_id` override is set.
+    pub has_linetype_id: bool,
+    /// Optional per-viewport layer linetype override.
+    pub linetype_id: u32,
+    /// Whether `lineweight` override is set.
+    pub has_lineweight: bool,
+    /// Optional per-viewport layer lineweight override.
+    pub lineweight: i16,
+    /// Whether `transparency` override is set.
+    pub has_transparency: bool,
+    /// Optional per-viewport layer transparency override.
+    pub transparency: u8,
+}
+
+/// SoA batch of PaperSpace `Viewport` entities (v0.2, `CADF_ENTITY_KIND_VIEWPORT = 14`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfViewportBatch {
+    /// Number of `Viewport` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// PaperSpace center points (length `count`).
+    pub centers: *const [f64; 3],
+    /// PaperSpace frame widths (`> 0.0`, length `count`).
+    pub widths: *const f64,
+    /// PaperSpace frame heights (`> 0.0`, length `count`).
+    pub heights: *const f64,
+    /// DCS 2D view center offsets (length `count`).
+    pub view_centers: *const [f64; 2],
+    /// ModelSpace WCS camera targets (length `count`).
+    pub view_targets: *const [f64; 3],
+    /// ModelSpace WCS view directions (length `count`).
+    pub view_directions: *const [f64; 3],
+    /// ModelSpace DCS view heights (`> 0.0`, length `count`).
+    pub view_heights: *const f64,
+    /// DCS view twist angles in radians (length `count`).
+    pub twist_angles: *const f64,
+    /// Perspective lens lengths in mm (`> 0.0`, length `count`).
+    pub lens_lengths: *const f64,
+    /// Front clipping plane distances (length `count`).
+    pub front_clip_zs: *const f64,
+    /// Back clipping plane distances (length `count`).
+    pub back_clip_zs: *const f64,
+    /// PaperSpace viewport numbers (`0` or `>= 2`, length `count`).
+    pub viewport_numbers: *const i16,
+    /// Viewport status bitflags (`CADF_VIEWPORT_FLAG_*`, length `count`).
+    pub status_flags: *const u32,
+    /// Clip kind tags (`CADF_VIEWPORT_CLIP_*`, length `count`).
+    pub clip_kinds: *const u8,
+    /// Clip entity IDs when `clip_kinds[i] == CADF_VIEWPORT_CLIP_ENTITY_REF` (length `count`, nullable).
+    pub clip_entity_ids: *const u64,
+    /// CSR vertex offsets of length `count + 1` for `InlineLoop` clips (`NULL` if none).
+    pub clip_vertex_offsets: *const u32,
+    /// Flat 2D clip loop vertices (`NULL` when `clip_vertices_len == 0`).
+    pub clip_vertices: *const [f64; 2],
+    /// Total length of `clip_vertices`.
+    pub clip_vertices_len: usize,
+    /// CSR bulge offsets of length `count + 1` for `InlineLoop` clips (`NULL` if none).
+    pub clip_bulge_offsets: *const u32,
+    /// Flat sparse clip bulges (`NULL` when `clip_bulges_len == 0`).
+    pub clip_bulges: *const CadfBulgeEntry,
+    /// Total length of `clip_bulges`.
+    pub clip_bulges_len: usize,
+    /// CSR layer override offsets of length `count + 1` (`NULL` if none).
+    pub layer_override_offsets: *const u32,
+    /// Flat per-viewport layer overrides (`NULL` when `layer_overrides_len == 0`).
+    pub layer_overrides: *const CadfViewportLayerOverride,
+    /// Total length of `layer_overrides`.
+    pub layer_overrides_len: usize,
+}
+
+/// SoA batch of `Ray` entities (v0.2, `CADF_ENTITY_KIND_RAY = 15`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfRayBatch {
+    /// Number of `Ray` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// WCS origin points (length `count`).
+    pub origins: *const [f64; 3],
+    /// Non-zero WCS direction vectors (length `count`).
+    pub directions: *const [f64; 3],
+}
+
+/// SoA batch of `XLine` entities (v0.2, `CADF_ENTITY_KIND_XLINE = 16`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfXLineBatch {
+    /// Number of `XLine` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// WCS anchor points (length `count`).
+    pub origins: *const [f64; 3],
+    /// Non-zero WCS direction vectors (length `count`).
+    pub directions: *const [f64; 3],
+}
+
+/// SoA batch of `Leader` entities (v0.2, `CADF_ENTITY_KIND_LEADER = 17`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfLeaderBatch {
+    /// Number of `Leader` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// CSR vertex offsets of length `count + 1`.
+    pub vertex_offsets: *const u32,
+    /// Flat WCS 3D vertex array of length `vertices_len`.
+    pub vertices: *const [f64; 3],
+    /// Total length of `vertices`.
+    pub vertices_len: usize,
+    /// Referenced dimension style IDs (length `count`).
+    pub dim_style_ids: *const u32,
+    /// Optional per-entity style overrides of length `count` (`NULL` = no overrides).
+    pub overrides: *const CadfDimStyleOverrides,
+    /// Optional flag array indicating `annotation_refs[i]` is set (`NULL` = all `None`).
+    pub has_annotation_ref: *const bool,
+    /// Attached annotation entity IDs (length `count`).
+    pub annotation_refs: *const u64,
+    /// Annotation type codes (`0..=3`, length `count`).
+    pub annotation_types: *const u8,
+    /// Arrowhead enabled flags (length `count`).
+    pub arrowhead_enabled: *const bool,
+    /// Hookline enabled flags (length `count`).
+    pub hookline_enabled: *const bool,
+    /// Hookline positive X flags (length `count`).
+    pub hookline_positive_x: *const bool,
+    /// Spline path flags (length `count`).
+    pub spline_path: *const bool,
+    /// Horizontal direction vectors in WCS (length `count`).
+    pub horizontal_dirs: *const [f64; 3],
+    /// Associated annotation text heights (length `count`).
+    pub text_heights: *const f64,
+    /// Associated annotation text widths (length `count`).
+    pub text_widths: *const f64,
+    /// Optional associative binding headers of length `count` (`NULL` = none).
+    pub associatives: *const CadfAssociativeBindingHeader,
+    /// Flat associative anchor array (`NULL` when `assoc_anchors_len == 0`).
+    pub assoc_anchors: *const CadfAssociativeAnchor,
+    /// Total length of `assoc_anchors`.
+    pub assoc_anchors_len: usize,
+    /// Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    pub has_extrusion: *const bool,
+    /// Optional extrusion normal array of length `count`.
+    pub extrusions: *const [f64; 3],
+}
+
+/// Leader cluster entry for [`CadfMLeaderBatch`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfMLeaderClusterInfo {
+    /// Landing point in WCS.
+    pub landing_point: [f64; 3],
+    /// Dogleg direction vector in WCS.
+    pub dogleg_vector: [f64; 3],
+    /// Dogleg length (`>= 0.0`).
+    pub dogleg_length: f64,
+    /// Start index into `line_vertex_offsets`.
+    pub line_offset: u32,
+    /// Number of leader lines in this cluster.
+    pub line_count: u32,
+}
+
+/// Block attribute `(tag, value)` entry for [`CadfMLeaderBatch`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfMLeaderAttrEntry {
+    /// Attribute tag string.
+    pub tag: CadfStrView,
+    /// Attribute value string.
+    pub value: CadfStrView,
+}
+
+/// Content descriptor for a single `MLeader` entity.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfMLeaderContentInfo {
+    /// Content kind (`CADF_MLEADER_CONTENT_NONE = 0`, `MTEXT = 1`, `BLOCK = 2`).
+    pub kind: u8,
+    /// Content position in WCS (MText or Block).
+    pub position: [f64; 3],
+    /// Text direction vector in WCS (MText).
+    pub direction: [f64; 3],
+    /// Borrowed UTF-8 text string (MText).
+    pub text: CadfStrView,
+    /// Referenced text style ID (MText).
+    pub text_style_id: u32,
+    /// Text height (MText).
+    pub text_height: f64,
+    /// Reference rectangle width (MText).
+    pub width: f64,
+    /// Rotation in radians (MText or Block).
+    pub rotation: f64,
+    /// Attachment point code (MText).
+    pub attachment: u8,
+    /// Content color (MText or Block).
+    pub color: CadfColor,
+    /// Referenced block definition ID (Block).
+    pub block_id: u32,
+    /// Block scale `[sx, sy, sz]` (Block).
+    pub scale: [f64; 3],
+    /// Start index into `attributes` (Block).
+    pub attr_offset: u32,
+    /// Number of attribute entries (Block).
+    pub attr_count: u32,
+}
+
+/// SoA batch of `MLeader` entities (v0.2, `CADF_ENTITY_KIND_MLEADER = 18`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfMLeaderBatch {
+    /// Number of `MLeader` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// Referenced multi-leader style IDs (length `count`).
+    pub style_ids: *const u32,
+    /// CSR cluster offsets of length `count + 1` (`NULL` if `clusters_len == 0`).
+    pub cluster_offsets: *const u32,
+    /// Flat cluster array of length `clusters_len`.
+    pub clusters: *const CadfMLeaderClusterInfo,
+    /// Total length of `clusters`.
+    pub clusters_len: usize,
+    /// CSR vertex offsets of length `total_lines + 1` (`NULL` if `total_lines == 0`).
+    pub line_vertex_offsets: *const u32,
+    /// Total number of leader lines across all clusters.
+    pub total_lines: usize,
+    /// Flat WCS 3D leader line vertices of length `line_vertices_len`.
+    pub line_vertices: *const [f64; 3],
+    /// Total length of `line_vertices`.
+    pub line_vertices_len: usize,
+    /// Content descriptors of length `count`.
+    pub contents: *const CadfMLeaderContentInfo,
+    /// Flat block attribute entries (`NULL` when `attributes_len == 0`).
+    pub attributes: *const CadfMLeaderAttrEntry,
+    /// Total length of `attributes`.
+    pub attributes_len: usize,
+    /// Overall scales (`> 0.0`, length `count`).
+    pub scales: *const f64,
+    /// Leader types (`0..=2`, length `count`).
+    pub leader_types: *const u8,
+    /// Enable landing flags (length `count`).
+    pub enable_landing: *const bool,
+    /// Enable dogleg flags (length `count`).
+    pub enable_dogleg: *const bool,
+    /// Optional associative binding headers of length `count` (`NULL` = none).
+    pub associatives: *const CadfAssociativeBindingHeader,
+    /// Flat associative anchor array (`NULL` when `assoc_anchors_len == 0`).
+    pub assoc_anchors: *const CadfAssociativeAnchor,
+    /// Total length of `assoc_anchors`.
+    pub assoc_anchors_len: usize,
+    /// Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    pub has_extrusion: *const bool,
+    /// Optional extrusion normal array of length `count`.
+    pub extrusions: *const [f64; 3],
+}
+
+/// Sparse cell descriptor for [`CadfTableBatch`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfTableCellInfo {
+    /// Zero-based row index.
+    pub row: u32,
+    /// Zero-based column index.
+    pub col: u32,
+    /// Cell content kind (`CADF_TABLE_CELL_EMPTY = 0`, `TEXT = 1`, `BLOCK = 2`).
+    pub content_kind: u8,
+    /// Borrowed UTF-8 text (when `content_kind == CADF_TABLE_CELL_TEXT`).
+    pub text: CadfStrView,
+    /// Block ID (when `content_kind == CADF_TABLE_CELL_BLOCK`).
+    pub block_id: u32,
+    /// Block scale factor.
+    pub block_scale: f64,
+    /// Block rotation in radians.
+    pub block_rotation: f64,
+    /// Whether block auto-fits cell bounds.
+    pub block_auto_fit: bool,
+    /// Whether `text_style_id` override is set.
+    pub has_text_style_id: bool,
+    /// Optional per-cell text style override.
+    pub text_style_id: u32,
+    /// Whether `text_height` override is set.
+    pub has_text_height: bool,
+    /// Optional per-cell text height override.
+    pub text_height: f64,
+    /// Whether `text_color` override is set.
+    pub has_text_color: bool,
+    /// Optional per-cell text color override.
+    pub text_color: CadfColor,
+    /// Whether `background_color` override is set.
+    pub has_background_color: bool,
+    /// Optional per-cell background color override.
+    pub background_color: CadfColor,
+    /// Cell alignment (`1..=9`).
+    pub alignment: u8,
+    /// Content rotation in radians.
+    pub rotation: f64,
+    /// Whether `margins` override is set.
+    pub has_margins: bool,
+    /// Optional per-cell `[horizontal, vertical]` margins.
+    pub margins: [f64; 2],
+    /// Border visibility bitmask (bits 0..3: top, right, bottom, left).
+    pub border_mask: u8,
+    /// Whether `border_color` override is set.
+    pub has_border_color: bool,
+    /// Optional per-cell border color override.
+    pub border_color: CadfColor,
+    /// Whether `border_lineweight` override is set.
+    pub has_border_lineweight: bool,
+    /// Optional per-cell border lineweight override.
+    pub border_lineweight: i16,
+}
+
+/// Rectangular merged cell range for [`CadfTableBatch`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfTableCellMergeInfo {
+    /// Inclusive top row index.
+    pub top_row: u32,
+    /// Inclusive bottom row index.
+    pub bottom_row: u32,
+    /// Inclusive left column index.
+    pub left_col: u32,
+    /// Inclusive right column index.
+    pub right_col: u32,
+}
+
+/// SoA batch of `Table` entities (v0.2, `CADF_ENTITY_KIND_TABLE = 19`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CadfTableBatch {
+    /// Number of `Table` entities in this batch.
+    pub count: usize,
+    /// Common properties array of length `count`.
+    pub common: *const CadfCommonProps,
+    /// Referenced table style IDs (length `count`).
+    pub style_ids: *const u32,
+    /// WCS insertion corner points (length `count`).
+    pub positions: *const [f64; 3],
+    /// WCS horizontal direction vectors (length `count`).
+    pub directions: *const [f64; 3],
+    /// Row counts (`>= 1`, length `count`).
+    pub rows: *const u32,
+    /// Column counts (`>= 1`, length `count`).
+    pub cols: *const u32,
+    /// CSR row height offsets of length `count + 1`.
+    pub row_height_offsets: *const u32,
+    /// Flat row heights array of length `row_heights_len`.
+    pub row_heights: *const f64,
+    /// Total length of `row_heights`.
+    pub row_heights_len: usize,
+    /// CSR column width offsets of length `count + 1`.
+    pub col_width_offsets: *const u32,
+    /// Flat column widths array of length `col_widths_len`.
+    pub col_widths: *const f64,
+    /// Total length of `col_widths`.
+    pub col_widths_len: usize,
+    /// Flow directions (`0 = Down`, `1 = Up`, length `count`).
+    pub flow_directions: *const u8,
+    /// CSR cell offsets of length `count + 1` (`NULL` if `cells_len == 0`).
+    pub cell_offsets: *const u32,
+    /// Flat sparse cells array of length `cells_len`.
+    pub cells: *const CadfTableCellInfo,
+    /// Total length of `cells`.
+    pub cells_len: usize,
+    /// CSR merge offsets of length `count + 1` (`NULL` if `merges_len == 0`).
+    pub merge_offsets: *const u32,
+    /// Flat merge ranges array of length `merges_len`.
+    pub merges: *const CadfTableCellMergeInfo,
+    /// Total length of `merges`.
+    pub merges_len: usize,
+    /// Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    pub has_extrusion: *const bool,
+    /// Optional extrusion normal array of length `count`.
+    pub extrusions: *const [f64; 3],
 }

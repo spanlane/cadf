@@ -7,8 +7,8 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-// Current CADF C-ABI version number.
-#define CADF_ABI_VERSION 1
+// Current CADF C-ABI version number (`2` for CADF v0.2).
+#define CADF_ABI_VERSION 2
 
 // Common entity flag: entity is visible.
 #define CADF_ENTITY_FLAG_VISIBLE (1 << 0)
@@ -18,6 +18,9 @@
 
 // Common entity flag: entity inherits properties from its enclosing block.
 #define CADF_ENTITY_FLAG_BY_BLOCK (1 << 2)
+
+// Common entity flag (v0.2): entity's associative binding is stale.
+#define CADF_ENTITY_FLAG_STALE_ASSOCIATIVITY (1 << 3)
 
 // Layer flag: layer is turned off.
 #define CADF_LAYER_FLAG_OFF (1 << 0)
@@ -37,8 +40,233 @@
 // Custom entity flag: foreign transform invalidated cached payload state.
 #define CADF_CUSTOM_ENTITY_FLAG_INVALIDATED 2
 
+// Custom entity flag (v0.2): unbounded custom entity routed unconditionally to Tier 0.
+#define CADF_CUSTOM_ENTITY_FLAG_UNBOUNDED 4
+
 // Extension record flag: bound entity geometry changed since last sync.
 #define CADF_EXTENSION_FLAG_STALE_BINDING 1
+
+// Viewport flag: viewport display is ON.
+#define CADF_VIEWPORT_FLAG_ON (1 << 0)
+
+// Viewport flag: viewport display is locked.
+#define CADF_VIEWPORT_FLAG_LOCKED (1 << 1)
+
+// Viewport flag: perspective mode enabled.
+#define CADF_VIEWPORT_FLAG_PERSPECTIVE (1 << 2)
+
+// Viewport flag: front clipping plane enabled.
+#define CADF_VIEWPORT_FLAG_FRONT_CLIP (1 << 3)
+
+// Viewport flag: back clipping plane enabled.
+#define CADF_VIEWPORT_FLAG_BACK_CLIP (1 << 4)
+
+// Viewport flag: UCS follow mode enabled.
+#define CADF_VIEWPORT_FLAG_UCS_FOLLOW (1 << 5)
+
+// Viewport flag: non-rectangular clip active.
+#define CADF_VIEWPORT_FLAG_NON_RECT_CLIP (1 << 6)
+
+// Viewport clip tag: rectangular frame (`0`).
+#define CADF_VIEWPORT_CLIP_NONE 0
+
+// Viewport clip tag: references a closed planar entity (`1`).
+#define CADF_VIEWPORT_CLIP_ENTITY_REF 1
+
+// Viewport clip tag: inline 2D closed boundary loop (`2`).
+#define CADF_VIEWPORT_CLIP_INLINE_LOOP 2
+
+// Dimension kind tag: Linear (`0`).
+#define CADF_DIM_KIND_LINEAR 0
+
+// Dimension kind tag: Aligned (`1`).
+#define CADF_DIM_KIND_ALIGNED 1
+
+// Dimension kind tag: Angular 2-line (`2`).
+#define CADF_DIM_KIND_ANGULAR 2
+
+// Dimension kind tag: Angular 3-point (`3`).
+#define CADF_DIM_KIND_ANGULAR_3P 3
+
+// Dimension kind tag: Diameter (`4`).
+#define CADF_DIM_KIND_DIAMETER 4
+
+// Dimension kind tag: Radius (`5`).
+#define CADF_DIM_KIND_RADIUS 5
+
+// Dimension kind tag: Ordinate (`6`).
+#define CADF_DIM_KIND_ORDINATE 6
+
+// Dimension kind tag: ArcLength (`7`).
+#define CADF_DIM_KIND_ARC_LENGTH 7
+
+// DimStyleOverrides bitmask bit 0: `text_style_id`.
+#define CADF_DIM_OVR_TEXT_STYLE_ID (1 << 0)
+
+// DimStyleOverrides bitmask bit 1: `text_height`.
+#define CADF_DIM_OVR_TEXT_HEIGHT (1 << 1)
+
+// DimStyleOverrides bitmask bit 2: `arrow_size`.
+#define CADF_DIM_OVR_ARROW_SIZE (1 << 2)
+
+// DimStyleOverrides bitmask bit 3: `ext_line_offset`.
+#define CADF_DIM_OVR_EXT_LINE_OFFSET (1 << 3)
+
+// DimStyleOverrides bitmask bit 4: `ext_line_extend`.
+#define CADF_DIM_OVR_EXT_LINE_EXTEND (1 << 4)
+
+// DimStyleOverrides bitmask bit 5: `text_gap`.
+#define CADF_DIM_OVR_TEXT_GAP (1 << 5)
+
+// DimStyleOverrides bitmask bit 6: `scale_factor`.
+#define CADF_DIM_OVR_SCALE_FACTOR (1 << 6)
+
+// DimStyleOverrides bitmask bit 7: `linear_scale`.
+#define CADF_DIM_OVR_LINEAR_SCALE (1 << 7)
+
+// DimStyleOverrides bitmask bit 8: `tick_size`.
+#define CADF_DIM_OVR_TICK_SIZE (1 << 8)
+
+// DimStyleOverrides bitmask bit 9: `center_mark_size`.
+#define CADF_DIM_OVR_CENTER_MARK_SIZE (1 << 9)
+
+// DimStyleOverrides bitmask bit 10: `dim_line_color`.
+#define CADF_DIM_OVR_DIM_LINE_COLOR (1 << 10)
+
+// DimStyleOverrides bitmask bit 11: `ext_line_color`.
+#define CADF_DIM_OVR_EXT_LINE_COLOR (1 << 11)
+
+// DimStyleOverrides bitmask bit 12: `text_color`.
+#define CADF_DIM_OVR_TEXT_COLOR (1 << 12)
+
+// DimStyleOverrides bitmask bit 13: `dim_line_weight`.
+#define CADF_DIM_OVR_DIM_LINE_WEIGHT (1 << 13)
+
+// DimStyleOverrides bitmask bit 14: `ext_line_weight`.
+#define CADF_DIM_OVR_EXT_LINE_WEIGHT (1 << 14)
+
+// DimStyleOverrides bitmask bit 15: `linear_precision`.
+#define CADF_DIM_OVR_LINEAR_PRECISION (1 << 15)
+
+// DimStyleOverrides bitmask bit 16: `angular_precision`.
+#define CADF_DIM_OVR_ANGULAR_PRECISION (1 << 16)
+
+// DimStyleOverrides bitmask bit 17: `linear_unit_format`.
+#define CADF_DIM_OVR_LINEAR_UNIT_FORMAT (1 << 17)
+
+// DimStyleOverrides bitmask bit 18: `angular_unit_format`.
+#define CADF_DIM_OVR_ANGULAR_UNIT_FORMAT (1 << 18)
+
+// DimStyleOverrides bitmask bit 19: `zero_suppression`.
+#define CADF_DIM_OVR_ZERO_SUPPRESSION (1 << 19)
+
+// DimStyleOverrides bitmask bit 20: `angular_zero_suppression`.
+#define CADF_DIM_OVR_ANGULAR_ZERO_SUPPRESSION (1 << 20)
+
+// DimStyleOverrides bitmask bit 21: `decimal_separator`.
+#define CADF_DIM_OVR_DECIMAL_SEPARATOR (1 << 21)
+
+// DimStyleOverrides bitmask bit 22: `text_vertical_pos`.
+#define CADF_DIM_OVR_TEXT_VERTICAL_POS (1 << 22)
+
+// DimStyleOverrides bitmask bit 23: `text_horizontal_pos`.
+#define CADF_DIM_OVR_TEXT_HORIZONTAL_POS (1 << 23)
+
+// DimStyleOverrides bitmask bit 24: `text_alignment_flags`.
+#define CADF_DIM_OVR_TEXT_ALIGNMENT_FLAGS (1 << 24)
+
+// DimStyleOverrides bitmask bit 25: `suppress_flags`.
+#define CADF_DIM_OVR_SUPPRESS_FLAGS (1 << 25)
+
+// DimStyleOverrides bitmask bit 26: `post_fix`.
+#define CADF_DIM_OVR_POST_FIX (1 << 26)
+
+// DimStyleOverrides bitmask bit 27: `arrow_block_1`.
+#define CADF_DIM_OVR_ARROW_BLOCK_1 (1 << 27)
+
+// DimStyleOverrides bitmask bit 28: `arrow_block_2`.
+#define CADF_DIM_OVR_ARROW_BLOCK_2 (1 << 28)
+
+// DimStyleOverrides bitmask bit 29: `dim_linetype_id`.
+#define CADF_DIM_OVR_DIM_LINETYPE_ID (1 << 29)
+
+// DimStyleOverrides bitmask bit 30: `ext1_linetype_id`.
+#define CADF_DIM_OVR_EXT1_LINETYPE_ID (1 << 30)
+
+// DimStyleOverrides bitmask bit 31: `ext2_linetype_id`.
+#define CADF_DIM_OVR_EXT2_LINETYPE_ID (1 << 31)
+
+// Typed reference kind tag: Layer (`0`).
+#define CADF_REF_KIND_LAYER 0
+
+// Typed reference kind tag: Linetype (`1`).
+#define CADF_REF_KIND_LINETYPE 1
+
+// Typed reference kind tag: TextStyle (`2`).
+#define CADF_REF_KIND_TEXT_STYLE 2
+
+// Typed reference kind tag: BlockDef (`3`).
+#define CADF_REF_KIND_BLOCK_DEF 3
+
+// Typed reference kind tag: Entity (`4`).
+#define CADF_REF_KIND_ENTITY 4
+
+// Typed reference kind tag: DimStyle (`5`).
+#define CADF_REF_KIND_DIM_STYLE 5
+
+// Typed reference kind tag: Blob (`6`).
+#define CADF_REF_KIND_BLOB 6
+
+// Typed reference kind tag: Layout (`7`).
+#define CADF_REF_KIND_LAYOUT 7
+
+// Typed reference kind tag: TableStyle (`8`, v0.2).
+#define CADF_REF_KIND_TABLE_STYLE 8
+
+// Typed reference kind tag: MLeaderStyle (`9`, v0.2).
+#define CADF_REF_KIND_MLEADER_STYLE 9
+
+// MLeader content kind tag: None (`0`).
+#define CADF_MLEADER_CONTENT_NONE 0
+
+// MLeader content kind tag: MText (`1`).
+#define CADF_MLEADER_CONTENT_MTEXT 1
+
+// MLeader content kind tag: Block (`2`).
+#define CADF_MLEADER_CONTENT_BLOCK 2
+
+// Table cell content kind tag: Empty (`0`).
+#define CADF_TABLE_CELL_EMPTY 0
+
+// Table cell content kind tag: Text (`1`).
+#define CADF_TABLE_CELL_TEXT 1
+
+// Table cell content kind tag: Block (`2`).
+#define CADF_TABLE_CELL_BLOCK 2
+
+// Associative sub-element tag: WholeEntity (`0`).
+#define CADF_SUB_ELEMENT_WHOLE_ENTITY 0
+
+// Associative sub-element tag: Vertex (`1`).
+#define CADF_SUB_ELEMENT_VERTEX 1
+
+// Associative sub-element tag: Edge (`2`).
+#define CADF_SUB_ELEMENT_EDGE 2
+
+// Associative sub-element tag: ArcCenter (`3`).
+#define CADF_SUB_ELEMENT_ARC_CENTER 3
+
+// Associative sub-element tag: ArcStart (`4`).
+#define CADF_SUB_ELEMENT_ARC_START 4
+
+// Associative sub-element tag: ArcEnd (`5`).
+#define CADF_SUB_ELEMENT_ARC_END 5
+
+// Associative sub-element tag: Midpoint (`6`).
+#define CADF_SUB_ELEMENT_MIDPOINT 6
+
+// Associative sub-element tag: Custom (`7`).
+#define CADF_SUB_ELEMENT_CUSTOM 7
 
 // Space classification tag: ModelSpace (`0`).
 #define CADF_SPACE_KIND_MODEL 0
@@ -90,6 +318,27 @@
 
 // Entity kind tag: BlockInsert (`12`).
 #define CADF_ENTITY_KIND_BLOCK_INSERT 12
+
+// Entity kind tag: Dimension (`13`, v0.2).
+#define CADF_ENTITY_KIND_DIMENSION 13
+
+// Entity kind tag: Viewport (`14`, v0.2).
+#define CADF_ENTITY_KIND_VIEWPORT 14
+
+// Entity kind tag: Ray (`15`, v0.2).
+#define CADF_ENTITY_KIND_RAY 15
+
+// Entity kind tag: XLine (`16`, v0.2).
+#define CADF_ENTITY_KIND_XLINE 16
+
+// Entity kind tag: Leader (`17`, v0.2).
+#define CADF_ENTITY_KIND_LEADER 17
+
+// Entity kind tag: MLeader (`18`, v0.2).
+#define CADF_ENTITY_KIND_MLEADER 18
+
+// Entity kind tag: Table (`19`, v0.2).
+#define CADF_ENTITY_KIND_TABLE 19
 
 // Color tag: inherit from layer (`0`).
 #define CADF_COLOR_BY_LAYER 0
@@ -571,6 +820,544 @@ typedef struct CadfCustomEntityInfo {
     struct CadfBytesView payload;
 } CadfCustomEntityInfo;
 
+// Flat C-ABI representation of [`cadf::DimStyleOverrides`].
+//
+// Only fields whose corresponding bit in `mask` (`CADF_DIM_OVR_*`) is set are active.
+typedef struct CadfDimStyleOverrides {
+    // Bitmask of overridden fields (`bits 0..=31`; `0` means no overrides).
+    uint64_t mask;
+    // Bit 0: overridden text style identifier.
+    uint32_t text_style_id;
+    // Bit 1: overridden text height (`> 0.0`).
+    double text_height;
+    // Bit 2: overridden arrow size (`>= 0.0`).
+    double arrow_size;
+    // Bit 3: overridden extension line offset (`>= 0.0`).
+    double ext_line_offset;
+    // Bit 4: overridden extension line extend (`>= 0.0`).
+    double ext_line_extend;
+    // Bit 5: overridden text gap.
+    double text_gap;
+    // Bit 6: overridden overall scale factor (`>= 0.0`).
+    double scale_factor;
+    // Bit 7: overridden linear scale (`!= 0.0`).
+    double linear_scale;
+    // Bit 8: overridden tick size (`>= 0.0`).
+    double tick_size;
+    // Bit 9: overridden center mark size.
+    double center_mark_size;
+    // Bit 10: overridden dimension line color.
+    struct CadfColor dim_line_color;
+    // Bit 11: overridden extension line color.
+    struct CadfColor ext_line_color;
+    // Bit 12: overridden text color.
+    struct CadfColor text_color;
+    // Bit 13: overridden dimension line weight.
+    int16_t dim_line_weight;
+    // Bit 14: overridden extension line weight.
+    int16_t ext_line_weight;
+    // Bit 15: overridden linear precision (`0..=12`).
+    uint8_t linear_precision;
+    // Bit 16: overridden angular precision (`0..=12`).
+    uint8_t angular_precision;
+    // Bit 17: overridden linear unit format.
+    uint8_t linear_unit_format;
+    // Bit 18: overridden angular unit format.
+    uint8_t angular_unit_format;
+    // Bit 19: overridden linear zero suppression.
+    uint8_t zero_suppression;
+    // Bit 20: overridden angular zero suppression.
+    uint8_t angular_zero_suppression;
+    // Bit 21: overridden decimal separator byte.
+    uint8_t decimal_separator;
+    // Bit 22: overridden text vertical position.
+    uint8_t text_vertical_pos;
+    // Bit 23: overridden text horizontal position.
+    uint8_t text_horizontal_pos;
+    // Bit 24: overridden text alignment flags.
+    uint8_t text_alignment_flags;
+    // Bit 25: overridden suppress flags.
+    uint8_t suppress_flags;
+    // Bit 26: overridden prefix/suffix template (`DIMPOST`).
+    struct CadfStrView post_fix;
+    // Bit 27: whether `arrow_block_1` is `Some`.
+    bool has_arrow_block_1;
+    // Bit 27: overridden first arrow block identifier.
+    uint32_t arrow_block_1;
+    // Bit 28: whether `arrow_block_2` is `Some`.
+    bool has_arrow_block_2;
+    // Bit 28: overridden second arrow block identifier.
+    uint32_t arrow_block_2;
+    // Bit 29: whether `dim_linetype_id` is `Some`.
+    bool has_dim_linetype_id;
+    // Bit 29: overridden dimension line linetype identifier.
+    uint32_t dim_linetype_id;
+    // Bit 30: whether `ext1_linetype_id` is `Some`.
+    bool has_ext1_linetype_id;
+    // Bit 30: overridden first extension line linetype identifier.
+    uint32_t ext1_linetype_id;
+    // Bit 31: whether `ext2_linetype_id` is `Some`.
+    bool has_ext2_linetype_id;
+    // Bit 31: overridden second extension line linetype identifier.
+    uint32_t ext2_linetype_id;
+} CadfDimStyleOverrides;
+
+// Per-entity associative binding header indexing into a flat `CadfAssociativeAnchor` slice.
+typedef struct CadfAssociativeBindingHeader {
+    // Whether this entity has an [`cadf::AssociativeBinding`].
+    bool has_binding;
+    // On-delete policy (`0..=2`).
+    uint8_t on_delete;
+    // On-target-modify policy (`0..=2`).
+    uint8_t on_target_modify;
+    // Start index into `assoc_anchors`.
+    uint32_t anchor_offset;
+    // Number of anchors for this entity.
+    uint32_t anchor_count;
+} CadfAssociativeBindingHeader;
+
+// C-ABI associative anchor record for `Dimension`, `Leader`, and `MLeader`.
+typedef struct CadfAssociativeAnchor {
+    // Target entity identifier (nonzero).
+    uint64_t target_id;
+    // Sub-element kind tag (`CADF_SUB_ELEMENT_*`).
+    uint8_t sub_element_kind;
+    // Custom sub-element kind (used only when `sub_element_kind == CADF_SUB_ELEMENT_CUSTOM`).
+    uint16_t sub_element_custom_kind;
+    // Sub-element index (used for `Vertex`, `Edge`, `Midpoint`, `Custom`).
+    uint32_t sub_element_index;
+    // Canonical `xxHash3-64` fingerprint of target entity.
+    uint64_t target_fingerprint;
+} CadfAssociativeAnchor;
+
+// SoA batch of `Dimension` entities (v0.2, `CADF_ENTITY_KIND_DIMENSION = 13`).
+typedef struct CadfDimensionBatch {
+    // Number of `Dimension` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // Dimension style ID array of length `count`.
+    const uint32_t *dim_style_ids;
+    // Optional per-entity overrides array of length `count` (`NULL` = no overrides).
+    const struct CadfDimStyleOverrides *overrides;
+    // Dimension kind tag array (`CADF_DIM_KIND_*`) of length `count`.
+    const uint8_t *kinds;
+    // First WCS 3D definition point per dimension (length `count`).
+    const double (*p1)[3];
+    // Second WCS 3D definition point per dimension (length `count`).
+    const double (*p2)[3];
+    // Third WCS 3D definition point per dimension (length `count`).
+    const double (*p3)[3];
+    // Fourth WCS 3D definition point per dimension (length `count`; `NULL` allowed if unused).
+    const double (*p4)[3];
+    // Fifth WCS 3D definition point per dimension (length `count`; `NULL` allowed if unused).
+    const double (*p5)[3];
+    // First scalar (`rotation` for Linear, `leader_length` for Diameter/Radius; length `count`).
+    const double *scalar1;
+    // Second scalar (`oblique_angle` for Linear/Aligned; length `count`).
+    const double *scalar2;
+    // Boolean kind flag (`is_x_datum` for Ordinate, `is_partial` for ArcLength; length `count`).
+    const bool *kind_flags;
+    // Optional flag array indicating `text_midpoints[i]` is set (`NULL` = all `None`).
+    const bool *has_text_midpoint;
+    // WCS text midpoint array of length `count`.
+    const double (*text_midpoints)[3];
+    // Optional flag array indicating `text_overrides[i]` is set (`NULL` = all `None`).
+    const bool *has_text_override;
+    // Borrowed UTF-8 text override array of length `count`.
+    const struct CadfStrView *text_overrides;
+    // Text rotation in OCS radians (length `count`).
+    const double *text_rotations;
+    // Attachment point (`1..=9`, length `count`).
+    const uint8_t *attachment_points;
+    // Optional flag array indicating `actual_measurements[i]` is set (`NULL` = all `None`).
+    const bool *has_actual_measurement;
+    // Cached actual measurement values (length `count`).
+    const double *actual_measurements;
+    // Optional flag array indicating `assoc_block_ids[i]` is set (`NULL` = all `None`).
+    const bool *has_assoc_block_id;
+    // Associative anonymous dimension block IDs (length `count`).
+    const uint32_t *assoc_block_ids;
+    // Optional associative binding headers of length `count` (`NULL` = none).
+    const struct CadfAssociativeBindingHeader *associatives;
+    // Flat associative anchor array (`NULL` allowed when `assoc_anchors_len == 0`).
+    const struct CadfAssociativeAnchor *assoc_anchors;
+    // Total length of `assoc_anchors`.
+    size_t assoc_anchors_len;
+    // Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    const bool *has_extrusion;
+    // Optional extrusion normal array of length `count`.
+    const double (*extrusions)[3];
+} CadfDimensionBatch;
+
+// Per-viewport layer override entry.
+typedef struct CadfViewportLayerOverride {
+    // Overridden layer identifier.
+    uint32_t layer_id;
+    // Whether the layer is frozen in this viewport.
+    bool frozen;
+    // Whether `color` override is set.
+    bool has_color;
+    // Optional per-viewport layer color override.
+    struct CadfColor color;
+    // Whether `linetype_id` override is set.
+    bool has_linetype_id;
+    // Optional per-viewport layer linetype override.
+    uint32_t linetype_id;
+    // Whether `lineweight` override is set.
+    bool has_lineweight;
+    // Optional per-viewport layer lineweight override.
+    int16_t lineweight;
+    // Whether `transparency` override is set.
+    bool has_transparency;
+    // Optional per-viewport layer transparency override.
+    uint8_t transparency;
+} CadfViewportLayerOverride;
+
+// SoA batch of PaperSpace `Viewport` entities (v0.2, `CADF_ENTITY_KIND_VIEWPORT = 14`).
+typedef struct CadfViewportBatch {
+    // Number of `Viewport` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // PaperSpace center points (length `count`).
+    const double (*centers)[3];
+    // PaperSpace frame widths (`> 0.0`, length `count`).
+    const double *widths;
+    // PaperSpace frame heights (`> 0.0`, length `count`).
+    const double *heights;
+    // DCS 2D view center offsets (length `count`).
+    const double (*view_centers)[2];
+    // ModelSpace WCS camera targets (length `count`).
+    const double (*view_targets)[3];
+    // ModelSpace WCS view directions (length `count`).
+    const double (*view_directions)[3];
+    // ModelSpace DCS view heights (`> 0.0`, length `count`).
+    const double *view_heights;
+    // DCS view twist angles in radians (length `count`).
+    const double *twist_angles;
+    // Perspective lens lengths in mm (`> 0.0`, length `count`).
+    const double *lens_lengths;
+    // Front clipping plane distances (length `count`).
+    const double *front_clip_zs;
+    // Back clipping plane distances (length `count`).
+    const double *back_clip_zs;
+    // PaperSpace viewport numbers (`0` or `>= 2`, length `count`).
+    const int16_t *viewport_numbers;
+    // Viewport status bitflags (`CADF_VIEWPORT_FLAG_*`, length `count`).
+    const uint32_t *status_flags;
+    // Clip kind tags (`CADF_VIEWPORT_CLIP_*`, length `count`).
+    const uint8_t *clip_kinds;
+    // Clip entity IDs when `clip_kinds[i] == CADF_VIEWPORT_CLIP_ENTITY_REF` (length `count`, nullable).
+    const uint64_t *clip_entity_ids;
+    // CSR vertex offsets of length `count + 1` for `InlineLoop` clips (`NULL` if none).
+    const uint32_t *clip_vertex_offsets;
+    // Flat 2D clip loop vertices (`NULL` when `clip_vertices_len == 0`).
+    const double (*clip_vertices)[2];
+    // Total length of `clip_vertices`.
+    size_t clip_vertices_len;
+    // CSR bulge offsets of length `count + 1` for `InlineLoop` clips (`NULL` if none).
+    const uint32_t *clip_bulge_offsets;
+    // Flat sparse clip bulges (`NULL` when `clip_bulges_len == 0`).
+    const struct CadfBulgeEntry *clip_bulges;
+    // Total length of `clip_bulges`.
+    size_t clip_bulges_len;
+    // CSR layer override offsets of length `count + 1` (`NULL` if none).
+    const uint32_t *layer_override_offsets;
+    // Flat per-viewport layer overrides (`NULL` when `layer_overrides_len == 0`).
+    const struct CadfViewportLayerOverride *layer_overrides;
+    // Total length of `layer_overrides`.
+    size_t layer_overrides_len;
+} CadfViewportBatch;
+
+// SoA batch of `Ray` entities (v0.2, `CADF_ENTITY_KIND_RAY = 15`).
+typedef struct CadfRayBatch {
+    // Number of `Ray` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // WCS origin points (length `count`).
+    const double (*origins)[3];
+    // Non-zero WCS direction vectors (length `count`).
+    const double (*directions)[3];
+} CadfRayBatch;
+
+// SoA batch of `XLine` entities (v0.2, `CADF_ENTITY_KIND_XLINE = 16`).
+typedef struct CadfXLineBatch {
+    // Number of `XLine` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // WCS anchor points (length `count`).
+    const double (*origins)[3];
+    // Non-zero WCS direction vectors (length `count`).
+    const double (*directions)[3];
+} CadfXLineBatch;
+
+// SoA batch of `Leader` entities (v0.2, `CADF_ENTITY_KIND_LEADER = 17`).
+typedef struct CadfLeaderBatch {
+    // Number of `Leader` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // CSR vertex offsets of length `count + 1`.
+    const uint32_t *vertex_offsets;
+    // Flat WCS 3D vertex array of length `vertices_len`.
+    const double (*vertices)[3];
+    // Total length of `vertices`.
+    size_t vertices_len;
+    // Referenced dimension style IDs (length `count`).
+    const uint32_t *dim_style_ids;
+    // Optional per-entity style overrides of length `count` (`NULL` = no overrides).
+    const struct CadfDimStyleOverrides *overrides;
+    // Optional flag array indicating `annotation_refs[i]` is set (`NULL` = all `None`).
+    const bool *has_annotation_ref;
+    // Attached annotation entity IDs (length `count`).
+    const uint64_t *annotation_refs;
+    // Annotation type codes (`0..=3`, length `count`).
+    const uint8_t *annotation_types;
+    // Arrowhead enabled flags (length `count`).
+    const bool *arrowhead_enabled;
+    // Hookline enabled flags (length `count`).
+    const bool *hookline_enabled;
+    // Hookline positive X flags (length `count`).
+    const bool *hookline_positive_x;
+    // Spline path flags (length `count`).
+    const bool *spline_path;
+    // Horizontal direction vectors in WCS (length `count`).
+    const double (*horizontal_dirs)[3];
+    // Associated annotation text heights (length `count`).
+    const double *text_heights;
+    // Associated annotation text widths (length `count`).
+    const double *text_widths;
+    // Optional associative binding headers of length `count` (`NULL` = none).
+    const struct CadfAssociativeBindingHeader *associatives;
+    // Flat associative anchor array (`NULL` when `assoc_anchors_len == 0`).
+    const struct CadfAssociativeAnchor *assoc_anchors;
+    // Total length of `assoc_anchors`.
+    size_t assoc_anchors_len;
+    // Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    const bool *has_extrusion;
+    // Optional extrusion normal array of length `count`.
+    const double (*extrusions)[3];
+} CadfLeaderBatch;
+
+// Leader cluster entry for [`CadfMLeaderBatch`].
+typedef struct CadfMLeaderClusterInfo {
+    // Landing point in WCS.
+    double landing_point[3];
+    // Dogleg direction vector in WCS.
+    double dogleg_vector[3];
+    // Dogleg length (`>= 0.0`).
+    double dogleg_length;
+    // Start index into `line_vertex_offsets`.
+    uint32_t line_offset;
+    // Number of leader lines in this cluster.
+    uint32_t line_count;
+} CadfMLeaderClusterInfo;
+
+// Content descriptor for a single `MLeader` entity.
+typedef struct CadfMLeaderContentInfo {
+    // Content kind (`CADF_MLEADER_CONTENT_NONE = 0`, `MTEXT = 1`, `BLOCK = 2`).
+    uint8_t kind;
+    // Content position in WCS (MText or Block).
+    double position[3];
+    // Text direction vector in WCS (MText).
+    double direction[3];
+    // Borrowed UTF-8 text string (MText).
+    struct CadfStrView text;
+    // Referenced text style ID (MText).
+    uint32_t text_style_id;
+    // Text height (MText).
+    double text_height;
+    // Reference rectangle width (MText).
+    double width;
+    // Rotation in radians (MText or Block).
+    double rotation;
+    // Attachment point code (MText).
+    uint8_t attachment;
+    // Content color (MText or Block).
+    struct CadfColor color;
+    // Referenced block definition ID (Block).
+    uint32_t block_id;
+    // Block scale `[sx, sy, sz]` (Block).
+    double scale[3];
+    // Start index into `attributes` (Block).
+    uint32_t attr_offset;
+    // Number of attribute entries (Block).
+    uint32_t attr_count;
+} CadfMLeaderContentInfo;
+
+// Block attribute `(tag, value)` entry for [`CadfMLeaderBatch`].
+typedef struct CadfMLeaderAttrEntry {
+    // Attribute tag string.
+    struct CadfStrView tag;
+    // Attribute value string.
+    struct CadfStrView value;
+} CadfMLeaderAttrEntry;
+
+// SoA batch of `MLeader` entities (v0.2, `CADF_ENTITY_KIND_MLEADER = 18`).
+typedef struct CadfMLeaderBatch {
+    // Number of `MLeader` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // Referenced multi-leader style IDs (length `count`).
+    const uint32_t *style_ids;
+    // CSR cluster offsets of length `count + 1` (`NULL` if `clusters_len == 0`).
+    const uint32_t *cluster_offsets;
+    // Flat cluster array of length `clusters_len`.
+    const struct CadfMLeaderClusterInfo *clusters;
+    // Total length of `clusters`.
+    size_t clusters_len;
+    // CSR vertex offsets of length `total_lines + 1` (`NULL` if `total_lines == 0`).
+    const uint32_t *line_vertex_offsets;
+    // Total number of leader lines across all clusters.
+    size_t total_lines;
+    // Flat WCS 3D leader line vertices of length `line_vertices_len`.
+    const double (*line_vertices)[3];
+    // Total length of `line_vertices`.
+    size_t line_vertices_len;
+    // Content descriptors of length `count`.
+    const struct CadfMLeaderContentInfo *contents;
+    // Flat block attribute entries (`NULL` when `attributes_len == 0`).
+    const struct CadfMLeaderAttrEntry *attributes;
+    // Total length of `attributes`.
+    size_t attributes_len;
+    // Overall scales (`> 0.0`, length `count`).
+    const double *scales;
+    // Leader types (`0..=2`, length `count`).
+    const uint8_t *leader_types;
+    // Enable landing flags (length `count`).
+    const bool *enable_landing;
+    // Enable dogleg flags (length `count`).
+    const bool *enable_dogleg;
+    // Optional associative binding headers of length `count` (`NULL` = none).
+    const struct CadfAssociativeBindingHeader *associatives;
+    // Flat associative anchor array (`NULL` when `assoc_anchors_len == 0`).
+    const struct CadfAssociativeAnchor *assoc_anchors;
+    // Total length of `assoc_anchors`.
+    size_t assoc_anchors_len;
+    // Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    const bool *has_extrusion;
+    // Optional extrusion normal array of length `count`.
+    const double (*extrusions)[3];
+} CadfMLeaderBatch;
+
+// Sparse cell descriptor for [`CadfTableBatch`].
+typedef struct CadfTableCellInfo {
+    // Zero-based row index.
+    uint32_t row;
+    // Zero-based column index.
+    uint32_t col;
+    // Cell content kind (`CADF_TABLE_CELL_EMPTY = 0`, `TEXT = 1`, `BLOCK = 2`).
+    uint8_t content_kind;
+    // Borrowed UTF-8 text (when `content_kind == CADF_TABLE_CELL_TEXT`).
+    struct CadfStrView text;
+    // Block ID (when `content_kind == CADF_TABLE_CELL_BLOCK`).
+    uint32_t block_id;
+    // Block scale factor.
+    double block_scale;
+    // Block rotation in radians.
+    double block_rotation;
+    // Whether block auto-fits cell bounds.
+    bool block_auto_fit;
+    // Whether `text_style_id` override is set.
+    bool has_text_style_id;
+    // Optional per-cell text style override.
+    uint32_t text_style_id;
+    // Whether `text_height` override is set.
+    bool has_text_height;
+    // Optional per-cell text height override.
+    double text_height;
+    // Whether `text_color` override is set.
+    bool has_text_color;
+    // Optional per-cell text color override.
+    struct CadfColor text_color;
+    // Whether `background_color` override is set.
+    bool has_background_color;
+    // Optional per-cell background color override.
+    struct CadfColor background_color;
+    // Cell alignment (`1..=9`).
+    uint8_t alignment;
+    // Content rotation in radians.
+    double rotation;
+    // Whether `margins` override is set.
+    bool has_margins;
+    // Optional per-cell `[horizontal, vertical]` margins.
+    double margins[2];
+    // Border visibility bitmask (bits 0..3: top, right, bottom, left).
+    uint8_t border_mask;
+    // Whether `border_color` override is set.
+    bool has_border_color;
+    // Optional per-cell border color override.
+    struct CadfColor border_color;
+    // Whether `border_lineweight` override is set.
+    bool has_border_lineweight;
+    // Optional per-cell border lineweight override.
+    int16_t border_lineweight;
+} CadfTableCellInfo;
+
+// Rectangular merged cell range for [`CadfTableBatch`].
+typedef struct CadfTableCellMergeInfo {
+    // Inclusive top row index.
+    uint32_t top_row;
+    // Inclusive bottom row index.
+    uint32_t bottom_row;
+    // Inclusive left column index.
+    uint32_t left_col;
+    // Inclusive right column index.
+    uint32_t right_col;
+} CadfTableCellMergeInfo;
+
+// SoA batch of `Table` entities (v0.2, `CADF_ENTITY_KIND_TABLE = 19`).
+typedef struct CadfTableBatch {
+    // Number of `Table` entities in this batch.
+    size_t count;
+    // Common properties array of length `count`.
+    const struct CadfCommonProps *common;
+    // Referenced table style IDs (length `count`).
+    const uint32_t *style_ids;
+    // WCS insertion corner points (length `count`).
+    const double (*positions)[3];
+    // WCS horizontal direction vectors (length `count`).
+    const double (*directions)[3];
+    // Row counts (`>= 1`, length `count`).
+    const uint32_t *rows;
+    // Column counts (`>= 1`, length `count`).
+    const uint32_t *cols;
+    // CSR row height offsets of length `count + 1`.
+    const uint32_t *row_height_offsets;
+    // Flat row heights array of length `row_heights_len`.
+    const double *row_heights;
+    // Total length of `row_heights`.
+    size_t row_heights_len;
+    // CSR column width offsets of length `count + 1`.
+    const uint32_t *col_width_offsets;
+    // Flat column widths array of length `col_widths_len`.
+    const double *col_widths;
+    // Total length of `col_widths`.
+    size_t col_widths_len;
+    // Flow directions (`0 = Down`, `1 = Up`, length `count`).
+    const uint8_t *flow_directions;
+    // CSR cell offsets of length `count + 1` (`NULL` if `cells_len == 0`).
+    const uint32_t *cell_offsets;
+    // Flat sparse cells array of length `cells_len`.
+    const struct CadfTableCellInfo *cells;
+    // Total length of `cells`.
+    size_t cells_len;
+    // CSR merge offsets of length `count + 1` (`NULL` if `merges_len == 0`).
+    const uint32_t *merge_offsets;
+    // Flat merge ranges array of length `merges_len`.
+    const struct CadfTableCellMergeInfo *merges;
+    // Total length of `merges`.
+    size_t merges_len;
+    // Optional extrusion flag array of length `count` (`NULL` = all default `+Z`).
+    const bool *has_extrusion;
+    // Optional extrusion normal array of length `count`.
+    const double (*extrusions)[3];
+} CadfTableBatch;
+
 // Configurable DoS and budget limits (`struct_size` MUST equal `sizeof(CadfLimits)`).
 typedef struct CadfLimits {
     // Must be set to `sizeof(CadfLimits)` before passing to any FFI function.
@@ -805,6 +1592,190 @@ typedef struct CadfSpaceInfo {
     size_t entity_count;
 } CadfSpaceInfo;
 
+// Dimension style table entry descriptor (`struct_size` MUST equal `sizeof(CadfDimStyleInfo)`).
+typedef struct CadfDimStyleInfo {
+    // Must be set to `sizeof(CadfDimStyleInfo)`.
+    size_t struct_size;
+    // Unique dimension style identifier.
+    uint32_t id;
+    // Borrowed UTF-8 style name.
+    struct CadfStrView name;
+    // Referenced text style identifier.
+    uint32_t text_style_id;
+    // Whether `dim_linetype_id` is set.
+    bool has_dim_linetype_id;
+    // Optional dimension line linetype identifier.
+    uint32_t dim_linetype_id;
+    // Whether `ext1_linetype_id` is set.
+    bool has_ext1_linetype_id;
+    // Optional first extension line linetype identifier.
+    uint32_t ext1_linetype_id;
+    // Whether `ext2_linetype_id` is set.
+    bool has_ext2_linetype_id;
+    // Optional second extension line linetype identifier.
+    uint32_t ext2_linetype_id;
+    // Whether `arrow_block_1` is set.
+    bool has_arrow_block_1;
+    // Optional first arrowhead block identifier.
+    uint32_t arrow_block_1;
+    // Whether `arrow_block_2` is set.
+    bool has_arrow_block_2;
+    // Optional second arrowhead block identifier.
+    uint32_t arrow_block_2;
+    // Whether `leader_arrow_block` is set.
+    bool has_leader_arrow_block;
+    // Optional leader arrowhead block identifier.
+    uint32_t leader_arrow_block;
+    // Dimension text height (`DIMTXT`, `> 0.0`).
+    double text_height;
+    // Arrowhead size (`DIMASZ`, `>= 0.0`).
+    double arrow_size;
+    // Extension line offset (`DIMEXO`, `>= 0.0`).
+    double ext_line_offset;
+    // Extension line extend (`DIMEXE`, `>= 0.0`).
+    double ext_line_extend;
+    // Gap around dimension text (`DIMGAP`).
+    double text_gap;
+    // Overall dimension scale factor (`DIMSCALE`, `>= 0.0`).
+    double scale_factor;
+    // Linear measurement scale factor (`DIMLFAC`, `!= 0.0`).
+    double linear_scale;
+    // Architectural tick size (`DIMTSZ`, `>= 0.0`).
+    double tick_size;
+    // Center mark size (`DIMCEN`).
+    double center_mark_size;
+    // Baseline dimension line spacing (`DIMDLI`, `>= 0.0`).
+    double dim_line_increment;
+    // Rounding increment (`DIMRND`, `>= 0.0`).
+    double rounding;
+    // Dimension line color (`DIMCLRD`).
+    struct CadfColor dim_line_color;
+    // Extension line color (`DIMCLRE`).
+    struct CadfColor ext_line_color;
+    // Dimension text color (`DIMCLRT`).
+    struct CadfColor text_color;
+    // Dimension line weight (`DIMLWD`).
+    int16_t dim_line_weight;
+    // Extension line weight (`DIMLWE`).
+    int16_t ext_line_weight;
+    // Linear decimal precision (`DIMDEC`, `0..=12`).
+    uint8_t linear_precision;
+    // Angular decimal precision (`DIMADEC`, `0..=12`).
+    uint8_t angular_precision;
+    // Linear unit format (`DIMLUNIT`).
+    uint8_t linear_unit_format;
+    // Angular unit format (`DIMAUNIT`).
+    uint8_t angular_unit_format;
+    // Linear zero suppression flags (`DIMZIN`).
+    uint8_t zero_suppression;
+    // Angular zero suppression flags (`DIMAZIN`).
+    uint8_t angular_zero_suppression;
+    // Decimal separator byte (`DIMDSEP`).
+    uint8_t decimal_separator;
+    // Text vertical placement (`DIMTAD`).
+    uint8_t text_vertical_pos;
+    // Text horizontal placement (`DIMJUST`).
+    uint8_t text_horizontal_pos;
+    // Text alignment flags (`DIMTIH`/`DIMTOH`).
+    uint8_t text_alignment_flags;
+    // Suppression flags (`DIMSD1`/`DIMSD2`/`DIMSE1`/`DIMSE2`).
+    uint8_t suppress_flags;
+    // Prefix/suffix template (`DIMPOST`).
+    struct CadfStrView post_fix;
+    // Whether alternate units are enabled (`DIMALT`).
+    bool alt_units_enabled;
+    // Alternate units multiplier (`DIMALTF`, `> 0.0`).
+    double alt_scale;
+    // Alternate units decimal precision (`DIMALTD`, `0..=12`).
+    uint8_t alt_precision;
+    // Alternate units prefix/suffix template (`DIMAPOST`).
+    struct CadfStrView alt_post_fix;
+} CadfDimStyleInfo;
+
+// Multi-leader style table entry descriptor (`struct_size` MUST equal `sizeof(CadfMLeaderStyleInfo)`).
+typedef struct CadfMLeaderStyleInfo {
+    // Must be set to `sizeof(CadfMLeaderStyleInfo)`.
+    size_t struct_size;
+    // Unique multi-leader style identifier.
+    uint32_t id;
+    // Borrowed UTF-8 style name.
+    struct CadfStrView name;
+    // Referenced text style identifier.
+    uint32_t text_style_id;
+    // Whether `arrow_block_id` is set.
+    bool has_arrow_block_id;
+    // Optional arrowhead block identifier.
+    uint32_t arrow_block_id;
+    // Whether `content_block_id` is set.
+    bool has_content_block_id;
+    // Optional content block identifier.
+    uint32_t content_block_id;
+    // Whether `leader_linetype_id` is set.
+    bool has_leader_linetype_id;
+    // Optional leader line linetype identifier.
+    uint32_t leader_linetype_id;
+    // Leader line color.
+    struct CadfColor leader_color;
+    // Text content color.
+    struct CadfColor text_color;
+    // Leader lineweight.
+    int16_t leader_lineweight;
+    // Leader type (`0 = None`, `1 = Straight`, `2 = Spline`).
+    uint8_t leader_type;
+    // Content type (`0 = None`, `1 = Block`, `2 = MText`).
+    uint8_t content_type;
+    // Arrowhead size (`>= 0.0`).
+    double arrow_size;
+    // MText height (`> 0.0`).
+    double text_height;
+    // Dogleg length (`>= 0.0`).
+    double dogleg_length;
+    // Landing gap (`>= 0.0`).
+    double landing_gap;
+    // Whether landing is enabled.
+    bool enable_landing;
+    // Whether dogleg is enabled.
+    bool enable_dogleg;
+    // Overall multi-leader scale (`> 0.0`).
+    double scale;
+} CadfMLeaderStyleInfo;
+
+// Table style table entry descriptor (`struct_size` MUST equal `sizeof(CadfTableStyleInfo)`).
+typedef struct CadfTableStyleInfo {
+    // Must be set to `sizeof(CadfTableStyleInfo)`.
+    size_t struct_size;
+    // Unique table style identifier.
+    uint32_t id;
+    // Borrowed UTF-8 style name.
+    struct CadfStrView name;
+    // Default cell text style identifier.
+    uint32_t text_style_id;
+    // Flow direction (`0 = Down`, `1 = Up`).
+    uint8_t flow_direction;
+    // Horizontal cell margin (`>= 0.0`).
+    double horizontal_cell_margin;
+    // Vertical cell margin (`>= 0.0`).
+    double vertical_cell_margin;
+    // Whether title row is suppressed.
+    bool title_suppressed;
+    // Whether header row is suppressed.
+    bool header_suppressed;
+    // Title row text height (`> 0.0`).
+    double title_text_height;
+    // Header row text height (`> 0.0`).
+    double header_text_height;
+    // Data row text height (`> 0.0`).
+    double data_text_height;
+    // Grid border color.
+    struct CadfColor grid_color;
+    // Default text color.
+    struct CadfColor text_color;
+    // Whether `fill_color` is set.
+    bool has_fill_color;
+    // Optional default cell background fill color.
+    struct CadfColor fill_color;
+} CadfTableStyleInfo;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -915,6 +1886,62 @@ CadfStatus cadf_doc_push_block_inserts(struct CadfDoc *doc,
 CadfStatus cadf_doc_push_custom_entities(struct CadfDoc *doc,
                                          const struct CadfCustomEntityInfo *items,
                                          size_t count);
+
+// Pushes a SoA batch of `Dimension` entities (all 8 variants) into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_dimensions(struct CadfDoc *doc,
+                                    uint32_t space_id,
+                                    const struct CadfDimensionBatch *batch);
+
+// Pushes a SoA batch of PaperSpace `Viewport` entities into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_viewports(struct CadfDoc *doc,
+                                   uint32_t space_id,
+                                   const struct CadfViewportBatch *batch);
+
+// Pushes a SoA batch of `Ray` entities into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_rays(struct CadfDoc *doc,
+                              uint32_t space_id,
+                              const struct CadfRayBatch *batch);
+
+// Pushes a SoA batch of `XLine` entities into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_xlines(struct CadfDoc *doc,
+                                uint32_t space_id,
+                                const struct CadfXLineBatch *batch);
+
+// Pushes a SoA batch of `Leader` entities into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_leaders(struct CadfDoc *doc,
+                                 uint32_t space_id,
+                                 const struct CadfLeaderBatch *batch);
+
+// Pushes a SoA batch of `MLeader` entities into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_mleaders(struct CadfDoc *doc,
+                                  uint32_t space_id,
+                                  const struct CadfMLeaderBatch *batch);
+
+// Pushes a SoA batch of `Table` entities into `space_id`.
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
+CadfStatus cadf_doc_push_tables(struct CadfDoc *doc,
+                                uint32_t space_id,
+                                const struct CadfTableBatch *batch);
 
 // Returns the thread-local NUL-terminated UTF-8 error message from the last FFI call.
 //
@@ -1109,6 +2136,62 @@ CadfStatus cadf_space_reader_next_batch(struct CadfSpaceReader *reader,
 // # Safety
 // All non-NULL pointer arguments must be valid and properly aligned for their documented types and lengths.
 void cadf_read_batch_free(struct CadfReadBatchView *batch);
+
+// Returns a borrowed pointer to the `Dimension` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfDimensionBatch *cadf_read_batch_dimensions(const struct CadfReadBatchView *view);
+
+// Returns a borrowed pointer to the `Viewport` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfViewportBatch *cadf_read_batch_viewports(const struct CadfReadBatchView *view);
+
+// Returns a borrowed pointer to the `Ray` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfRayBatch *cadf_read_batch_rays(const struct CadfReadBatchView *view);
+
+// Returns a borrowed pointer to the `XLine` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfXLineBatch *cadf_read_batch_xlines(const struct CadfReadBatchView *view);
+
+// Returns a borrowed pointer to the `Leader` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfLeaderBatch *cadf_read_batch_leaders(const struct CadfReadBatchView *view);
+
+// Returns a borrowed pointer to the `MLeader` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfMLeaderBatch *cadf_read_batch_mleaders(const struct CadfReadBatchView *view);
+
+// Returns a borrowed pointer to the `Table` SoA batch inside `view`, or `NULL` if `view` is `NULL`.
+//
+// The returned pointer remains valid until `cadf_read_batch_free(view)`.
+//
+// # Safety
+// `view` must be a valid `CadfReadBatchView` pointer or `NULL`.
+const struct CadfTableBatch *cadf_read_batch_tables(const struct CadfReadBatchView *view);
 
 // Declares an extension in `doc.extensions.extensions_used` (and optionally `extensions_required`).
 //
@@ -1436,6 +2519,70 @@ CadfStatus cadf_doc_get_space_draw_order(const struct CadfDoc *doc,
                                          uint64_t *out_entity_ids,
                                          size_t capacity,
                                          size_t *out_count);
+
+// Returns the number of `DimStyle` entries in `doc.extended_tables`.
+//
+// # Safety
+// `doc` must be a valid `CadfDoc` pointer or `NULL`.
+size_t cadf_doc_dim_style_count(const struct CadfDoc *doc);
+
+// Reads the `DimStyle` entry at `index` into `*out_info` (populates `struct_size`).
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned.
+CadfStatus cadf_doc_get_dim_style(const struct CadfDoc *doc,
+                                  size_t index,
+                                  struct CadfDimStyleInfo *out_info);
+
+// Inserts or updates a `DimStyle` entry in `doc.extended_tables` by `info->id`
+// (validates `struct_size` and all numeric invariants).
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned.
+CadfStatus cadf_doc_upsert_dim_style(struct CadfDoc *doc, const struct CadfDimStyleInfo *info);
+
+// Returns the number of `MLeaderStyle` entries in `doc.extended_tables`.
+//
+// # Safety
+// `doc` must be a valid `CadfDoc` pointer or `NULL`.
+size_t cadf_doc_mleader_style_count(const struct CadfDoc *doc);
+
+// Reads the `MLeaderStyle` entry at `index` into `*out_info` (populates `struct_size`).
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned.
+CadfStatus cadf_doc_get_mleader_style(const struct CadfDoc *doc,
+                                      size_t index,
+                                      struct CadfMLeaderStyleInfo *out_info);
+
+// Inserts or updates an `MLeaderStyle` entry in `doc.extended_tables` by `info->id`
+// (validates `struct_size` and all numeric invariants).
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned.
+CadfStatus cadf_doc_upsert_mleader_style(struct CadfDoc *doc,
+                                         const struct CadfMLeaderStyleInfo *info);
+
+// Returns the number of `TableStyle` entries in `doc.extended_tables`.
+//
+// # Safety
+// `doc` must be a valid `CadfDoc` pointer or `NULL`.
+size_t cadf_doc_table_style_count(const struct CadfDoc *doc);
+
+// Reads the `TableStyle` entry at `index` into `*out_info` (populates `struct_size`).
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned.
+CadfStatus cadf_doc_get_table_style(const struct CadfDoc *doc,
+                                    size_t index,
+                                    struct CadfTableStyleInfo *out_info);
+
+// Inserts or updates a `TableStyle` entry in `doc.extended_tables` by `info->id`
+// (validates `struct_size` and all numeric invariants).
+//
+// # Safety
+// All non-NULL pointer arguments must be valid and properly aligned.
+CadfStatus cadf_doc_upsert_table_style(struct CadfDoc *doc, const struct CadfTableStyleInfo *info);
 
 #ifdef __cplusplus
 }  // extern "C"

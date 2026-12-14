@@ -4,18 +4,132 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use cadf::{BlockDefinition, BlockId, CoreTables, Document, Entity, EntityGeometry, SpaceId};
+use cadf::{
+    BlockDefinition, BlockId, CoreTables, DimStyleOverrides, Document, Entity, EntityGeometry,
+    ExtendedTables, MLeaderContent, SpaceId, TableCellContent, DIM_OVR_ARROW_BLOCK_1,
+    DIM_OVR_ARROW_BLOCK_2,
+};
 
 use crate::error::{AdapterError, AdapterResult};
 
-/// Performs an iterative Kahn topological sort over the `BlockDefinition` -> `BlockInsert`
-/// dependency graph, returning block IDs in **leaf-first** order (dependencies before dependents).
+fn collect_override_block_refs(overrides: &DimStyleOverrides, out: &mut Vec<BlockId>) {
+    let Some(vals) = overrides.values.as_deref() else {
+        return;
+    };
+    if (overrides.mask & DIM_OVR_ARROW_BLOCK_1) != 0 {
+        if let Some(id) = vals.arrow_block_1 {
+            out.push(id);
+        }
+    }
+    if (overrides.mask & DIM_OVR_ARROW_BLOCK_2) != 0 {
+        if let Some(id) = vals.arrow_block_2 {
+            out.push(id);
+        }
+    }
+}
+
+fn collect_entity_block_refs(
+    ent: &Entity,
+    extended_tables: Option<&ExtendedTables>,
+    out: &mut Vec<BlockId>,
+) {
+    match &ent.geometry {
+        EntityGeometry::BlockInsert { block_id, .. } => {
+            out.push(*block_id);
+        }
+        EntityGeometry::Dimension {
+            dim_style_id,
+            assoc_block_id,
+            overrides,
+            ..
+        } => {
+            if let Some(id) = assoc_block_id {
+                out.push(*id);
+            }
+            collect_override_block_refs(overrides, out);
+            if let Some(ext) = extended_tables {
+                if let Some(style) = ext.dim_style(*dim_style_id) {
+                    if let Some(id) = style.arrow_block_1 {
+                        out.push(id);
+                    }
+                    if let Some(id) = style.arrow_block_2 {
+                        out.push(id);
+                    }
+                    if let Some(id) = style.leader_arrow_block {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        EntityGeometry::Leader {
+            dim_style_id,
+            overrides,
+            ..
+        } => {
+            collect_override_block_refs(overrides, out);
+            if let Some(ext) = extended_tables {
+                if let Some(style) = ext.dim_style(*dim_style_id) {
+                    if let Some(id) = style.leader_arrow_block {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        EntityGeometry::MLeader {
+            style_id, content, ..
+        } => {
+            if let MLeaderContent::Block { block_id, .. } = content {
+                out.push(*block_id);
+            }
+            if let Some(ext) = extended_tables {
+                if let Some(style) = ext.mleader_style(*style_id) {
+                    if let Some(id) = style.arrow_block_id {
+                        out.push(id);
+                    }
+                    if let Some(id) = style.content_block_id {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        EntityGeometry::Table { cells, .. } => {
+            for cell in cells {
+                if let TableCellContent::Block { block_id, .. } = cell.content {
+                    out.push(block_id);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Performs an iterative Kahn topological sort over block dependencies (including v0.1
+/// `BlockInsert` and v0.2 `Dimension`/`Leader`/`MLeader`/`Table` block references),
+/// returning block IDs in **leaf-first** order (dependencies before dependents).
 ///
 /// Uses zero recursion so deeply nested block trees cannot overflow the stack, and rejects
 /// cyclic block references deterministically with [`AdapterError::CyclicBlockReference`].
 pub fn toposort_blocks(
     blocks: &[BlockDefinition],
     spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+) -> AdapterResult<Vec<BlockId>> {
+    toposort_blocks_inner(blocks, spaces, None)
+}
+
+/// Variant of [`toposort_blocks`] that also traverses block references inherited through
+/// [`ExtendedTables`] (`DimStyle` arrow blocks and `MLeaderStyle` arrow/content blocks).
+pub fn toposort_blocks_with_extended(
+    blocks: &[BlockDefinition],
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extended_tables: &ExtendedTables,
+) -> AdapterResult<Vec<BlockId>> {
+    toposort_blocks_inner(blocks, spaces, Some(extended_tables))
+}
+
+fn toposort_blocks_inner(
+    blocks: &[BlockDefinition],
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extended_tables: Option<&ExtendedTables>,
 ) -> AdapterResult<Vec<BlockId>> {
     let mut block_space: BTreeMap<BlockId, SpaceId> = BTreeMap::new();
     let mut in_degree: BTreeMap<BlockId, usize> = BTreeMap::new();
@@ -28,13 +142,16 @@ pub fn toposort_blocks(
         dependents.entry(blk.id).or_default();
     }
 
+    let mut refs_buf = Vec::new();
     for (&blk_id, &sp_id) in &block_space {
         let Some(ents) = spaces.get(&sp_id) else {
             continue;
         };
         let mut deps_seen = BTreeSet::new();
         for ent in ents {
-            if let EntityGeometry::BlockInsert { block_id: dep, .. } = ent.geometry {
+            refs_buf.clear();
+            collect_entity_block_refs(ent, extended_tables, &mut refs_buf);
+            for &dep in &refs_buf {
                 if block_space.contains_key(&dep) && deps_seen.insert(dep) {
                     dependents.entry(dep).or_default().insert(blk_id);
                     if let Some(deg) = in_degree.get_mut(&blk_id) {
@@ -113,7 +230,8 @@ pub fn validate_global_entity_id_uniqueness(doc: &Document) -> AdapterResult<()>
 /// Runs all pre-write safety guards on `doc` and returns the leaf-first block topological order.
 pub fn validate_document_for_host_write(doc: &Document) -> AdapterResult<Vec<BlockId>> {
     doc.tables.validate()?;
+    doc.extended_tables.validate()?;
     validate_space_id_disjointness(&doc.tables)?;
     validate_global_entity_id_uniqueness(doc)?;
-    toposort_blocks(&doc.tables.blocks, &doc.spaces)
+    toposort_blocks_with_extended(&doc.tables.blocks, &doc.spaces, &doc.extended_tables)
 }

@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use cadf::{
-    CoreTables, CustomEntityEnvelope, Entity, EntityId, ExtensionStore, Metadata, SpaceId,
-    StringPool,
+    CoreTables, CustomEntityEnvelope, Entity, EntityId, ExtendedTables, ExtensionStore, Metadata,
+    SpaceId, StringPool,
 };
 
 use crate::capabilities::HostCapabilities;
@@ -70,6 +70,13 @@ pub trait HostReader {
     /// Reads core symbol tables and interns any referenced strings into `strings`.
     fn read_tables(&mut self, strings: &mut StringPool) -> AdapterResult<CoreTables>;
 
+    /// Reads v0.2 extended style tables (`DimStyle`, `MLeaderStyle`, `TableStyle`).
+    ///
+    /// Default implementation returns an empty [`ExtendedTables`] for source compatibility.
+    fn read_extended_tables(&mut self, _strings: &mut StringPool) -> AdapterResult<ExtendedTables> {
+        Ok(ExtendedTables::default())
+    }
+
     /// Streams host entities in deterministic batches of at most `batch_size` into `sink`.
     fn read_entities(
         &mut self,
@@ -119,6 +126,17 @@ pub trait HostWriter {
     ///
     /// `tables.blocks` is guaranteed to be topologically ordered leaf-first by the pipeline.
     fn write_tables(&mut self, tables: &CoreTables, strings: &StringPool) -> AdapterResult<()>;
+
+    /// Writes v0.2 extended style tables (`DimStyle`, `MLeaderStyle`, `TableStyle`) to the host.
+    ///
+    /// Default implementation is a no-op for source compatibility.
+    fn write_extended_tables(
+        &mut self,
+        _tables: &ExtendedTables,
+        _strings: &StringPool,
+    ) -> AdapterResult<()> {
+        Ok(())
+    }
 
     /// Writes a deterministic batch of entities belonging to `space_id`.
     fn write_entities(

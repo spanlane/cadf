@@ -53,6 +53,7 @@ pub fn read_document_from_host(
     }
 
     doc.tables = reader.read_tables(&mut doc.strings)?;
+    doc.extended_tables = reader.read_extended_tables(&mut doc.strings)?;
 
     if let Some(progress) = reader.progress_port() {
         if progress.is_cancelled() {
@@ -138,6 +139,7 @@ pub fn write_document_to_host(
 
     let mut report = AdapterReport::default();
     let mut id_gen = IdGenerator::new(0x5052_4F58_5900_0001);
+    let mut working_strings = doc.strings.clone();
 
     if let Some(progress) = writer.progress_port() {
         if progress.is_cancelled() {
@@ -147,7 +149,7 @@ pub fn write_document_to_host(
     }
 
     writer.begin_write()?;
-    writer.write_metadata(&doc.metadata, &doc.strings)?;
+    writer.write_metadata(&doc.metadata, &working_strings)?;
 
     // Reorder blocks into leaf-first topological order before passing tables to host.
     let mut tables_ordered = doc.tables.clone();
@@ -157,7 +159,8 @@ pub fn write_document_to_host(
         .iter()
         .filter_map(|id| blk_by_id.get(id).copied().cloned())
         .collect();
-    writer.write_tables(&tables_ordered, &doc.strings)?;
+    writer.write_tables(&tables_ordered, &working_strings)?;
+    writer.write_extended_tables(&doc.extended_tables, &working_strings)?;
 
     if let Some(progress) = writer.progress_port() {
         if progress.is_cancelled() {
@@ -194,10 +197,19 @@ pub fn write_document_to_host(
         let mut sorted_ents: Vec<&Entity> = ents.iter().collect();
         sorted_ents.sort_by_key(|e| (e.common.draw_order, e.common.entity_id));
 
+        let space_extents = doc.finite_drawing_extents(sp)?;
         let mut lowered_all = Vec::with_capacity(sorted_ents.len());
         for ent in sorted_ents {
-            let expanded =
-                apply_fallbacks_for_entity(ent, &caps, &mut id_gen, &mut report.diagnostics)?;
+            let expanded = apply_fallbacks_for_entity(
+                ent,
+                &caps,
+                &doc.tables,
+                &doc.extended_tables,
+                space_extents,
+                &mut working_strings,
+                &mut id_gen,
+                &mut report.diagnostics,
+            )?;
             lowered_all.extend(expanded);
         }
 
@@ -205,7 +217,7 @@ pub fn write_document_to_host(
         space_draw_orders.insert(sp, draw_ids);
 
         for chunk in lowered_all.chunks(effective_batch) {
-            writer.write_entities(sp, chunk, &doc.strings)?;
+            writer.write_entities(sp, chunk, &working_strings)?;
         }
         report.entities_processed = report.entities_processed.saturating_add(lowered_all.len());
     }
@@ -217,10 +229,24 @@ pub fn write_document_to_host(
                 ce_port.write_custom_entities(&doc.extensions.custom_entities)?;
                 report.custom_entities_processed = doc.extensions.custom_entities.len();
             } else {
-                handle_custom_entity_fallback(doc, writer, &caps, &mut id_gen, &mut report)?;
+                handle_custom_entity_fallback(
+                    doc,
+                    writer,
+                    &caps,
+                    &working_strings,
+                    &mut id_gen,
+                    &mut report,
+                )?;
             }
         } else {
-            handle_custom_entity_fallback(doc, writer, &caps, &mut id_gen, &mut report)?;
+            handle_custom_entity_fallback(
+                doc,
+                writer,
+                &caps,
+                &working_strings,
+                &mut id_gen,
+                &mut report,
+            )?;
         }
     }
 
@@ -279,6 +305,7 @@ fn handle_custom_entity_fallback(
     doc: &Document,
     writer: &mut dyn HostWriter,
     caps: &crate::capabilities::HostCapabilities,
+    strings: &cadf::StringPool,
     id_gen: &mut IdGenerator,
     report: &mut AdapterReport,
 ) -> AdapterResult<()> {
@@ -290,7 +317,7 @@ fn handle_custom_entity_fallback(
             });
         }
         let proxy = lower_custom_entity_to_proxy(env, &[], id_gen);
-        writer.write_entities(env.space_id, &proxy, &doc.strings)?;
+        writer.write_entities(env.space_id, &proxy, strings)?;
         report.custom_entities_processed = report.custom_entities_processed.saturating_add(1);
         report.entities_processed = report.entities_processed.saturating_add(proxy.len());
         report.diagnostics.push(AdapterDiagnostic::warning(

@@ -4,20 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
 use cadf::{
-    BlockDefinition, BlockId, EntityId, Layer, LayerFlags, LayerId, Layout, Linetype, LinetypeId,
-    SpaceId, TextStyle, TextStyleId, Units,
+    BlockDefinition, BlockId, DimStyle, DimStyleId, EntityId, Layer, LayerFlags, LayerId, Layout,
+    Linetype, LinetypeId, MLeaderStyle, MLeaderStyleId, SpaceId, TableStyle, TableStyleId,
+    TextStyle, TextStyleId, Units,
 };
 use cadf_adapter::units::{
     cadf_units_to_insunits as adapter_units_to_insunits, insunits_to_cadf_units,
 };
-use cadf_adapter::validate::toposort_blocks;
+use cadf_adapter::validate::toposort_blocks_with_extended;
 
 use crate::error::{CadfStatus, FfiError};
 use crate::handles::CadfDoc;
 use crate::types::{
     parse_layout_kind, read_slice, validate_struct_size, CadfAabb3, CadfBlockDefInfo, CadfColor,
-    CadfLayerInfo, CadfLayoutInfo, CadfLinetypeInfo, CadfMetadata, CadfSpaceInfo, CadfStrView,
-    CadfTextStyleInfo, CADF_SPACE_KIND_BLOCK,
+    CadfDimStyleInfo, CadfLayerInfo, CadfLayoutInfo, CadfLinetypeInfo, CadfMLeaderStyleInfo,
+    CadfMetadata, CadfSpaceInfo, CadfStrView, CadfTableStyleInfo, CadfTextStyleInfo,
+    CADF_SPACE_KIND_BLOCK,
 };
 
 // ---------------------------------------------------------------------------
@@ -717,7 +719,12 @@ pub unsafe extern "C" fn cadf_doc_block_topo_order(
         }
         // SAFETY: `doc` is non-null.
         let inner = unsafe { &(*doc).doc };
-        let order = toposort_blocks(&inner.tables.blocks, &inner.spaces).map_err(FfiError::from)?;
+        let order = toposort_blocks_with_extended(
+            &inner.tables.blocks,
+            &inner.spaces,
+            &inner.extended_tables,
+        )
+        .map_err(FfiError::from)?;
         // SAFETY: `out_count` is non-null.
         unsafe {
             *out_count = order.len();
@@ -1014,6 +1021,479 @@ pub unsafe extern "C" fn cadf_doc_get_space_draw_order(
             for (i, &(_, eid)) in pairs.iter().take(n).enumerate() {
                 dst[i] = eid;
             }
+        }
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CADF v0.2 Extended Style Tables (DimStyle, MLeaderStyle, TableStyle)
+// ---------------------------------------------------------------------------
+
+/// Returns the number of `DimStyle` entries in `doc.extended_tables`.
+///
+/// # Safety
+/// `doc` must be a valid `CadfDoc` pointer or `NULL`.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_dim_style_count(doc: *const CadfDoc) -> usize {
+    crate::ffi_guard_value!(0, {
+        if doc.is_null() {
+            return 0;
+        }
+        // SAFETY: `doc` is non-null.
+        unsafe { (*doc).doc.extended_tables.dim_styles.len() }
+    })
+}
+
+/// Reads the `DimStyle` entry at `index` into `*out_info` (populates `struct_size`).
+///
+/// # Safety
+/// All non-NULL pointer arguments must be valid and properly aligned.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_get_dim_style(
+    doc: *const CadfDoc,
+    index: usize,
+    out_info: *mut CadfDimStyleInfo,
+) -> CadfStatus {
+    crate::ffi_guard!({
+        if doc.is_null() {
+            return Err(FfiError::null_ptr("doc"));
+        }
+        if out_info.is_null() {
+            return Err(FfiError::null_ptr("out_info"));
+        }
+        // SAFETY: `doc` is non-null.
+        let inner = unsafe { &(*doc).doc };
+        let s = inner
+            .extended_tables
+            .dim_styles
+            .get(index)
+            .ok_or_else(|| FfiError::invalid_arg("dim_style index out of bounds"))?;
+        let name = inner.strings.get(s.name).unwrap_or("");
+        let post_fix = inner.strings.get(s.post_fix).unwrap_or("");
+        let alt_post_fix = inner.strings.get(s.alt_post_fix).unwrap_or("");
+        // SAFETY: `out_info` is non-null.
+        unsafe {
+            *out_info = CadfDimStyleInfo {
+                struct_size: size_of::<CadfDimStyleInfo>(),
+                id: s.id.0,
+                name: CadfStrView::from_str(name),
+                text_style_id: s.text_style_id.0,
+                has_dim_linetype_id: s.dim_linetype_id.is_some(),
+                dim_linetype_id: s.dim_linetype_id.map_or(0, |id| id.0),
+                has_ext1_linetype_id: s.ext1_linetype_id.is_some(),
+                ext1_linetype_id: s.ext1_linetype_id.map_or(0, |id| id.0),
+                has_ext2_linetype_id: s.ext2_linetype_id.is_some(),
+                ext2_linetype_id: s.ext2_linetype_id.map_or(0, |id| id.0),
+                has_arrow_block_1: s.arrow_block_1.is_some(),
+                arrow_block_1: s.arrow_block_1.map_or(0, |id| id.0),
+                has_arrow_block_2: s.arrow_block_2.is_some(),
+                arrow_block_2: s.arrow_block_2.map_or(0, |id| id.0),
+                has_leader_arrow_block: s.leader_arrow_block.is_some(),
+                leader_arrow_block: s.leader_arrow_block.map_or(0, |id| id.0),
+                text_height: s.text_height,
+                arrow_size: s.arrow_size,
+                ext_line_offset: s.ext_line_offset,
+                ext_line_extend: s.ext_line_extend,
+                text_gap: s.text_gap,
+                scale_factor: s.scale_factor,
+                linear_scale: s.linear_scale,
+                tick_size: s.tick_size,
+                center_mark_size: s.center_mark_size,
+                dim_line_increment: s.dim_line_increment,
+                rounding: s.rounding,
+                dim_line_color: CadfColor::from_cadf(s.dim_line_color),
+                ext_line_color: CadfColor::from_cadf(s.ext_line_color),
+                text_color: CadfColor::from_cadf(s.text_color),
+                dim_line_weight: s.dim_line_weight,
+                ext_line_weight: s.ext_line_weight,
+                linear_precision: s.linear_precision,
+                angular_precision: s.angular_precision,
+                linear_unit_format: s.linear_unit_format,
+                angular_unit_format: s.angular_unit_format,
+                zero_suppression: s.zero_suppression,
+                angular_zero_suppression: s.angular_zero_suppression,
+                decimal_separator: s.decimal_separator,
+                text_vertical_pos: s.text_vertical_pos,
+                text_horizontal_pos: s.text_horizontal_pos,
+                text_alignment_flags: s.text_alignment_flags,
+                suppress_flags: s.suppress_flags,
+                post_fix: CadfStrView::from_str(post_fix),
+                alt_units_enabled: s.alt_units_enabled,
+                alt_scale: s.alt_scale,
+                alt_precision: s.alt_precision,
+                alt_post_fix: CadfStrView::from_str(alt_post_fix),
+            };
+        }
+        Ok(())
+    })
+}
+
+/// Inserts or updates a `DimStyle` entry in `doc.extended_tables` by `info->id`
+/// (validates `struct_size` and all numeric invariants).
+///
+/// # Safety
+/// All non-NULL pointer arguments must be valid and properly aligned.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_upsert_dim_style(
+    doc: *mut CadfDoc,
+    info: *const CadfDimStyleInfo,
+) -> CadfStatus {
+    crate::ffi_guard!({
+        if doc.is_null() {
+            return Err(FfiError::null_ptr("doc"));
+        }
+        if info.is_null() {
+            return Err(FfiError::null_ptr("info"));
+        }
+        // SAFETY: `info` is non-null.
+        let i = unsafe { *info };
+        validate_struct_size::<CadfDimStyleInfo>("CadfDimStyleInfo", i.struct_size)?;
+        // SAFETY: caller guarantees valid UTF-8 views.
+        let name_str = unsafe { i.name.as_str("dim_style.name")? };
+        let post_str = unsafe { i.post_fix.as_str("dim_style.post_fix")? };
+        let alt_post_str = unsafe { i.alt_post_fix.as_str("dim_style.alt_post_fix")? };
+        let dim_line_color = i.dim_line_color.to_cadf()?;
+        let ext_line_color = i.ext_line_color.to_cadf()?;
+        let text_color = i.text_color.to_cadf()?;
+
+        // SAFETY: `doc` is non-null.
+        let inner = unsafe { &mut (*doc).doc };
+        let name = inner.strings.intern(name_str).map_err(FfiError::from)?;
+        let post_fix = inner.strings.intern(post_str).map_err(FfiError::from)?;
+        let alt_post_fix = inner.strings.intern(alt_post_str).map_err(FfiError::from)?;
+
+        let style = DimStyle {
+            id: DimStyleId(i.id),
+            name,
+            text_style_id: TextStyleId(i.text_style_id),
+            dim_linetype_id: i
+                .has_dim_linetype_id
+                .then_some(LinetypeId(i.dim_linetype_id)),
+            ext1_linetype_id: i
+                .has_ext1_linetype_id
+                .then_some(LinetypeId(i.ext1_linetype_id)),
+            ext2_linetype_id: i
+                .has_ext2_linetype_id
+                .then_some(LinetypeId(i.ext2_linetype_id)),
+            arrow_block_1: i.has_arrow_block_1.then_some(BlockId(i.arrow_block_1)),
+            arrow_block_2: i.has_arrow_block_2.then_some(BlockId(i.arrow_block_2)),
+            leader_arrow_block: i
+                .has_leader_arrow_block
+                .then_some(BlockId(i.leader_arrow_block)),
+            text_height: i.text_height,
+            arrow_size: i.arrow_size,
+            ext_line_offset: i.ext_line_offset,
+            ext_line_extend: i.ext_line_extend,
+            text_gap: i.text_gap,
+            scale_factor: i.scale_factor,
+            linear_scale: i.linear_scale,
+            tick_size: i.tick_size,
+            center_mark_size: i.center_mark_size,
+            dim_line_increment: i.dim_line_increment,
+            rounding: i.rounding,
+            dim_line_color,
+            ext_line_color,
+            text_color,
+            dim_line_weight: i.dim_line_weight,
+            ext_line_weight: i.ext_line_weight,
+            linear_precision: i.linear_precision,
+            angular_precision: i.angular_precision,
+            linear_unit_format: i.linear_unit_format,
+            angular_unit_format: i.angular_unit_format,
+            zero_suppression: i.zero_suppression,
+            angular_zero_suppression: i.angular_zero_suppression,
+            decimal_separator: i.decimal_separator,
+            text_vertical_pos: i.text_vertical_pos,
+            text_horizontal_pos: i.text_horizontal_pos,
+            text_alignment_flags: i.text_alignment_flags,
+            suppress_flags: i.suppress_flags,
+            post_fix,
+            alt_units_enabled: i.alt_units_enabled,
+            alt_scale: i.alt_scale,
+            alt_precision: i.alt_precision,
+            alt_post_fix,
+        };
+        style.validate().map_err(FfiError::from)?;
+        if let Some(existing) = inner
+            .extended_tables
+            .dim_styles
+            .iter_mut()
+            .find(|s| s.id == style.id)
+        {
+            *existing = style;
+        } else {
+            inner.extended_tables.dim_styles.push(style);
+        }
+        Ok(())
+    })
+}
+
+/// Returns the number of `MLeaderStyle` entries in `doc.extended_tables`.
+///
+/// # Safety
+/// `doc` must be a valid `CadfDoc` pointer or `NULL`.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_mleader_style_count(doc: *const CadfDoc) -> usize {
+    crate::ffi_guard_value!(0, {
+        if doc.is_null() {
+            return 0;
+        }
+        // SAFETY: `doc` is non-null.
+        unsafe { (*doc).doc.extended_tables.mleader_styles.len() }
+    })
+}
+
+/// Reads the `MLeaderStyle` entry at `index` into `*out_info` (populates `struct_size`).
+///
+/// # Safety
+/// All non-NULL pointer arguments must be valid and properly aligned.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_get_mleader_style(
+    doc: *const CadfDoc,
+    index: usize,
+    out_info: *mut CadfMLeaderStyleInfo,
+) -> CadfStatus {
+    crate::ffi_guard!({
+        if doc.is_null() {
+            return Err(FfiError::null_ptr("doc"));
+        }
+        if out_info.is_null() {
+            return Err(FfiError::null_ptr("out_info"));
+        }
+        // SAFETY: `doc` is non-null.
+        let inner = unsafe { &(*doc).doc };
+        let s = inner
+            .extended_tables
+            .mleader_styles
+            .get(index)
+            .ok_or_else(|| FfiError::invalid_arg("mleader_style index out of bounds"))?;
+        let name = inner.strings.get(s.name).unwrap_or("");
+        // SAFETY: `out_info` is non-null.
+        unsafe {
+            *out_info = CadfMLeaderStyleInfo {
+                struct_size: size_of::<CadfMLeaderStyleInfo>(),
+                id: s.id.0,
+                name: CadfStrView::from_str(name),
+                text_style_id: s.text_style_id.0,
+                has_arrow_block_id: s.arrow_block_id.is_some(),
+                arrow_block_id: s.arrow_block_id.map_or(0, |id| id.0),
+                has_content_block_id: s.content_block_id.is_some(),
+                content_block_id: s.content_block_id.map_or(0, |id| id.0),
+                has_leader_linetype_id: s.leader_linetype_id.is_some(),
+                leader_linetype_id: s.leader_linetype_id.map_or(0, |id| id.0),
+                leader_color: CadfColor::from_cadf(s.leader_color),
+                text_color: CadfColor::from_cadf(s.text_color),
+                leader_lineweight: s.leader_lineweight,
+                leader_type: s.leader_type,
+                content_type: s.content_type,
+                arrow_size: s.arrow_size,
+                text_height: s.text_height,
+                dogleg_length: s.dogleg_length,
+                landing_gap: s.landing_gap,
+                enable_landing: s.enable_landing,
+                enable_dogleg: s.enable_dogleg,
+                scale: s.scale,
+            };
+        }
+        Ok(())
+    })
+}
+
+/// Inserts or updates an `MLeaderStyle` entry in `doc.extended_tables` by `info->id`
+/// (validates `struct_size` and all numeric invariants).
+///
+/// # Safety
+/// All non-NULL pointer arguments must be valid and properly aligned.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_upsert_mleader_style(
+    doc: *mut CadfDoc,
+    info: *const CadfMLeaderStyleInfo,
+) -> CadfStatus {
+    crate::ffi_guard!({
+        if doc.is_null() {
+            return Err(FfiError::null_ptr("doc"));
+        }
+        if info.is_null() {
+            return Err(FfiError::null_ptr("info"));
+        }
+        // SAFETY: `info` is non-null.
+        let i = unsafe { *info };
+        validate_struct_size::<CadfMLeaderStyleInfo>("CadfMLeaderStyleInfo", i.struct_size)?;
+        // SAFETY: caller guarantees valid UTF-8 view.
+        let name_str = unsafe { i.name.as_str("mleader_style.name")? };
+        let leader_color = i.leader_color.to_cadf()?;
+        let text_color = i.text_color.to_cadf()?;
+
+        // SAFETY: `doc` is non-null.
+        let inner = unsafe { &mut (*doc).doc };
+        let name = inner.strings.intern(name_str).map_err(FfiError::from)?;
+        let style = MLeaderStyle {
+            id: MLeaderStyleId(i.id),
+            name,
+            text_style_id: TextStyleId(i.text_style_id),
+            arrow_block_id: i.has_arrow_block_id.then_some(BlockId(i.arrow_block_id)),
+            content_block_id: i
+                .has_content_block_id
+                .then_some(BlockId(i.content_block_id)),
+            leader_linetype_id: i
+                .has_leader_linetype_id
+                .then_some(LinetypeId(i.leader_linetype_id)),
+            leader_color,
+            text_color,
+            leader_lineweight: i.leader_lineweight,
+            leader_type: i.leader_type,
+            content_type: i.content_type,
+            arrow_size: i.arrow_size,
+            text_height: i.text_height,
+            dogleg_length: i.dogleg_length,
+            landing_gap: i.landing_gap,
+            enable_landing: i.enable_landing,
+            enable_dogleg: i.enable_dogleg,
+            scale: i.scale,
+        };
+        style.validate().map_err(FfiError::from)?;
+        if let Some(existing) = inner
+            .extended_tables
+            .mleader_styles
+            .iter_mut()
+            .find(|s| s.id == style.id)
+        {
+            *existing = style;
+        } else {
+            inner.extended_tables.mleader_styles.push(style);
+        }
+        Ok(())
+    })
+}
+
+/// Returns the number of `TableStyle` entries in `doc.extended_tables`.
+///
+/// # Safety
+/// `doc` must be a valid `CadfDoc` pointer or `NULL`.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_table_style_count(doc: *const CadfDoc) -> usize {
+    crate::ffi_guard_value!(0, {
+        if doc.is_null() {
+            return 0;
+        }
+        // SAFETY: `doc` is non-null.
+        unsafe { (*doc).doc.extended_tables.table_styles.len() }
+    })
+}
+
+/// Reads the `TableStyle` entry at `index` into `*out_info` (populates `struct_size`).
+///
+/// # Safety
+/// All non-NULL pointer arguments must be valid and properly aligned.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_get_table_style(
+    doc: *const CadfDoc,
+    index: usize,
+    out_info: *mut CadfTableStyleInfo,
+) -> CadfStatus {
+    crate::ffi_guard!({
+        if doc.is_null() {
+            return Err(FfiError::null_ptr("doc"));
+        }
+        if out_info.is_null() {
+            return Err(FfiError::null_ptr("out_info"));
+        }
+        // SAFETY: `doc` is non-null.
+        let inner = unsafe { &(*doc).doc };
+        let s = inner
+            .extended_tables
+            .table_styles
+            .get(index)
+            .ok_or_else(|| FfiError::invalid_arg("table_style index out of bounds"))?;
+        let name = inner.strings.get(s.name).unwrap_or("");
+        // SAFETY: `out_info` is non-null.
+        unsafe {
+            *out_info = CadfTableStyleInfo {
+                struct_size: size_of::<CadfTableStyleInfo>(),
+                id: s.id.0,
+                name: CadfStrView::from_str(name),
+                text_style_id: s.text_style_id.0,
+                flow_direction: s.flow_direction,
+                horizontal_cell_margin: s.horizontal_cell_margin,
+                vertical_cell_margin: s.vertical_cell_margin,
+                title_suppressed: s.title_suppressed,
+                header_suppressed: s.header_suppressed,
+                title_text_height: s.title_text_height,
+                header_text_height: s.header_text_height,
+                data_text_height: s.data_text_height,
+                grid_color: CadfColor::from_cadf(s.grid_color),
+                text_color: CadfColor::from_cadf(s.text_color),
+                has_fill_color: s.fill_color.is_some(),
+                fill_color: s
+                    .fill_color
+                    .map(CadfColor::from_cadf)
+                    .unwrap_or(CadfColor::from_cadf(cadf::Color::ByLayer)),
+            };
+        }
+        Ok(())
+    })
+}
+
+/// Inserts or updates a `TableStyle` entry in `doc.extended_tables` by `info->id`
+/// (validates `struct_size` and all numeric invariants).
+///
+/// # Safety
+/// All non-NULL pointer arguments must be valid and properly aligned.
+#[no_mangle]
+pub unsafe extern "C" fn cadf_doc_upsert_table_style(
+    doc: *mut CadfDoc,
+    info: *const CadfTableStyleInfo,
+) -> CadfStatus {
+    crate::ffi_guard!({
+        if doc.is_null() {
+            return Err(FfiError::null_ptr("doc"));
+        }
+        if info.is_null() {
+            return Err(FfiError::null_ptr("info"));
+        }
+        // SAFETY: `info` is non-null.
+        let i = unsafe { *info };
+        validate_struct_size::<CadfTableStyleInfo>("CadfTableStyleInfo", i.struct_size)?;
+        // SAFETY: caller guarantees valid UTF-8 view.
+        let name_str = unsafe { i.name.as_str("table_style.name")? };
+        let grid_color = i.grid_color.to_cadf()?;
+        let text_color = i.text_color.to_cadf()?;
+        let fill_color = if i.has_fill_color {
+            Some(i.fill_color.to_cadf()?)
+        } else {
+            None
+        };
+
+        // SAFETY: `doc` is non-null.
+        let inner = unsafe { &mut (*doc).doc };
+        let name = inner.strings.intern(name_str).map_err(FfiError::from)?;
+        let style = TableStyle {
+            id: TableStyleId(i.id),
+            name,
+            text_style_id: TextStyleId(i.text_style_id),
+            flow_direction: i.flow_direction,
+            horizontal_cell_margin: i.horizontal_cell_margin,
+            vertical_cell_margin: i.vertical_cell_margin,
+            title_suppressed: i.title_suppressed,
+            header_suppressed: i.header_suppressed,
+            title_text_height: i.title_text_height,
+            header_text_height: i.header_text_height,
+            data_text_height: i.data_text_height,
+            grid_color,
+            text_color,
+            fill_color,
+        };
+        style.validate().map_err(FfiError::from)?;
+        if let Some(existing) = inner
+            .extended_tables
+            .table_styles
+            .iter_mut()
+            .find(|s| s.id == style.id)
+        {
+            *existing = style;
+        } else {
+            inner.extended_tables.table_styles.push(style);
         }
         Ok(())
     })

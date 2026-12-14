@@ -7,10 +7,14 @@
 #include <cstring>
 #include <vector>
 
+static_assert(CADF_ABI_VERSION == 2, "CADF_ABI_VERSION must be 2");
 static_assert(offsetof(CadfLimits, struct_size) == 0, "CadfLimits::struct_size offset");
 static_assert(offsetof(CadfLoadOptions, struct_size) == 0, "CadfLoadOptions::struct_size offset");
 static_assert(offsetof(CadfSaveOptions, struct_size) == 0, "CadfSaveOptions::struct_size offset");
 static_assert(offsetof(CadfMetadata, struct_size) == 0, "CadfMetadata::struct_size offset");
+static_assert(offsetof(CadfDimStyleInfo, struct_size) == 0, "CadfDimStyleInfo::struct_size offset");
+static_assert(offsetof(CadfMLeaderStyleInfo, struct_size) == 0, "CadfMLeaderStyleInfo::struct_size offset");
+static_assert(offsetof(CadfTableStyleInfo, struct_size) == 0, "CadfTableStyleInfo::struct_size offset");
 static_assert(sizeof(CadfColor) == 4, "CadfColor size");
 static_assert(sizeof(CadfAabb3) == 48, "CadfAabb3 size");
 
@@ -20,6 +24,14 @@ static CadfStrView sv(const char *s) {
 
 int main() {
     assert(cadf_abi_version() == CADF_ABI_VERSION);
+    assert(cadf_abi_version() == 2);
+    assert(cadf_read_batch_dimensions(nullptr) == nullptr);
+    assert(cadf_read_batch_viewports(nullptr) == nullptr);
+    assert(cadf_read_batch_rays(nullptr) == nullptr);
+    assert(cadf_read_batch_xlines(nullptr) == nullptr);
+    assert(cadf_read_batch_leaders(nullptr) == nullptr);
+    assert(cadf_read_batch_mleaders(nullptr) == nullptr);
+    assert(cadf_read_batch_tables(nullptr) == nullptr);
 
     // Panic guard in C++17
     assert(cadf_internal_test_panic() == CADF_ERR_PANIC);

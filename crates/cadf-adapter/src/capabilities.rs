@@ -91,6 +91,18 @@ pub struct HostCapabilities {
     pub supports_lwpolyline_bulge: bool,
     /// Whether the host natively supports `BlockInsert` `MINSERT` grids (`rows > 1 || cols > 1`).
     pub supports_minsert: bool,
+    /// Whether the host natively supports `EntityGeometry::Dimension` (v0.2).
+    pub supports_dimension: bool,
+    /// Whether the host natively supports `EntityGeometry::Viewport` (v0.2).
+    pub supports_viewport: bool,
+    /// Whether the host natively supports `EntityGeometry::Ray` and `EntityGeometry::XLine` (v0.2).
+    pub supports_ray_xline: bool,
+    /// Whether the host natively supports `EntityGeometry::Leader` (v0.2).
+    pub supports_leader: bool,
+    /// Whether the host natively supports `EntityGeometry::MLeader` (v0.2).
+    pub supports_mleader: bool,
+    /// Whether the host natively supports `EntityGeometry::Table` (v0.2).
+    pub supports_table: bool,
     /// Whether the host supports preserving `CustomEntityEnvelope` payloads via `CustomEntityPort`.
     pub supports_custom_entities: bool,
     /// Whether the host supports preserving `ExtensionRecord` payloads via `ExtensionDataPort`.
@@ -112,7 +124,7 @@ impl Default for HostCapabilities {
 }
 
 impl HostCapabilities {
-    /// Returns capabilities advertising full native support for all CADF v0.1 features.
+    /// Returns capabilities advertising full native support for all CADF v0.1/v0.2 features.
     #[must_use]
     pub fn full() -> Self {
         Self {
@@ -121,6 +133,12 @@ impl HostCapabilities {
             supports_hatch: true,
             supports_lwpolyline_bulge: true,
             supports_minsert: true,
+            supports_dimension: true,
+            supports_viewport: true,
+            supports_ray_xline: true,
+            supports_leader: true,
+            supports_mleader: true,
+            supports_table: true,
             supports_custom_entities: true,
             supports_extensions: true,
             supports_draw_order: true,
@@ -130,7 +148,7 @@ impl HostCapabilities {
         }
     }
 
-    /// Returns minimal capabilities where complex primitives require fallback lowering.
+    /// Returns minimal capabilities where complex and v0.2 primitives require fallback lowering.
     #[must_use]
     pub fn minimal() -> Self {
         Self {
@@ -139,6 +157,12 @@ impl HostCapabilities {
             supports_hatch: false,
             supports_lwpolyline_bulge: false,
             supports_minsert: false,
+            supports_dimension: false,
+            supports_viewport: false,
+            supports_ray_xline: false,
+            supports_leader: false,
+            supports_mleader: false,
+            supports_table: false,
             supports_custom_entities: false,
             supports_extensions: false,
             supports_draw_order: false,

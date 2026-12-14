@@ -39,11 +39,15 @@ pub use error::{
     AdapterDiagnostic, AdapterError, AdapterResult, DiagnosticCode, DiagnosticSeverity,
 };
 pub use fallback::{
-    apply_fallbacks_for_entity, expand_minsert, lower_custom_entity_to_proxy, lower_ellipse,
-    lower_hatch, lower_lwpolyline_bulges, lower_spline,
+    apply_fallbacks_for_entity, expand_minsert, lower_custom_entity_to_proxy, lower_dimension,
+    lower_ellipse, lower_hatch, lower_leader, lower_lwpolyline_bulges, lower_mleader, lower_ray,
+    lower_spline, lower_table, lower_viewport, lower_xline,
 };
 pub use id_map::IdMap;
-pub use math::{arbitrary_axis_basis, normalize_unit_extrusion, ocs_to_wcs, wcs_to_ocs};
+pub use math::{
+    arbitrary_axis_basis, normalize_unit_extrusion, ocs_to_wcs, validate_rigid_2d_matrix,
+    wcs_to_ocs, OcsBasis, AAA_THRESHOLD, DEFAULT_NORMAL_EPS, RIGID_2D_EPS,
+};
 pub use pipeline::{read_document_from_host, write_document_to_host, AdapterReport};
 pub use ports::{
     CustomEntityPort, DrawOrderPort, ExtensionDataPort, HostReader, HostWriter,
@@ -51,6 +55,6 @@ pub use ports::{
 };
 pub use units::{cadf_units_to_insunits, insunits_to_cadf_units};
 pub use validate::{
-    toposort_blocks, validate_document_for_host_write, validate_global_entity_id_uniqueness,
-    validate_space_id_disjointness,
+    toposort_blocks, toposort_blocks_with_extended, validate_document_for_host_write,
+    validate_global_entity_id_uniqueness, validate_space_id_disjointness,
 };

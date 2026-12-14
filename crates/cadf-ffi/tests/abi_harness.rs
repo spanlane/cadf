@@ -408,3 +408,35 @@ fn four_fixture_ffi_roundtrip_passes_verify_and_semantic_diff() {
         );
     }
 }
+
+#[test]
+fn csdc_v2_legacy_sidecar_still_decodes_cleanly() {
+    use cadf::{encode_extensions_chunk, xxh3_64, ExtensionStore};
+
+    // Build a minimal valid CSDC v2 sidecar blob (version = 2, empty tables/maps).
+    let ext_bytes = encode_extensions_chunk(&ExtensionStore::default()).unwrap();
+    let mut body = Vec::new();
+    body.extend_from_slice(&(ext_bytes.len() as u32).to_le_bytes());
+    body.extend_from_slice(&ext_bytes);
+    body.extend_from_slice(&0u32.to_le_bytes()); // blob_count
+    body.extend_from_slice(&0u32.to_le_bytes()); // prop_count
+                                                 // v2 section: 7 empty maps (layers, linetypes, text_styles, blocks, spaces, block_aabbs, layout_extents)
+    for _ in 0..7 {
+        body.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let checksum = xxh3_64(&body);
+    let mut v2_blob = Vec::with_capacity(16 + body.len());
+    v2_blob.extend_from_slice(b"CSDC");
+    v2_blob.extend_from_slice(&2u16.to_le_bytes()); // version 2
+    v2_blob.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    v2_blob.extend_from_slice(&checksum.to_le_bytes());
+    v2_blob.extend_from_slice(&body);
+
+    let mut doc: *mut CadfDoc = std::ptr::null_mut();
+    assert_eq!(unsafe { cadf_doc_new(&mut doc) }, CadfStatus::CadfOk);
+    assert_eq!(
+        unsafe { cadf_doc_import_sidecar_bytes(doc, v2_blob.as_ptr(), v2_blob.len()) },
+        CadfStatus::CadfOk
+    );
+    unsafe { cadf_doc_free(doc) };
+}

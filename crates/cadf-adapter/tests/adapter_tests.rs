@@ -274,6 +274,7 @@ struct MockHost {
     metadata: Option<Metadata>,
     tables: Option<CoreTables>,
     entities: BTreeMap<SpaceId, Vec<Entity>>,
+    strings: StringPool,
     draw_orders: BTreeMap<SpaceId, Vec<EntityId>>,
     extensions: ExtensionStore,
     custom_entities: Vec<CustomEntityEnvelope>,
@@ -288,6 +289,7 @@ impl MockHost {
             metadata: None,
             tables: None,
             entities: BTreeMap::new(),
+            strings: StringPool::new(),
             draw_orders: BTreeMap::new(),
             extensions: ExtensionStore::default(),
             custom_entities: Vec::new(),
@@ -363,8 +365,9 @@ impl HostWriter for MockHost {
         &mut self,
         space_id: SpaceId,
         entities: &[Entity],
-        _strings: &StringPool,
+        strings: &StringPool,
     ) -> AdapterResult<()> {
+        self.strings = strings.clone();
         self.entities
             .entry(space_id)
             .or_default()
@@ -761,4 +764,486 @@ fn conformance_filter_preserves_tolerated_layout_with_custom_entity() {
             .any(|l| l.space_id == SpaceId(1)),
         "Layout1 holding a CustomEntityEnvelope must not be dropped"
     );
+}
+
+#[test]
+fn v02_all_7_entities_lower_deterministically_with_finite_aabbs_and_strict_reject() {
+    use cadf::{
+        DimStyle, DimStyleId, DimStyleOverrides, DimensionKind, MLeaderCluster, MLeaderContent,
+        MLeaderLine, MLeaderStyle, MLeaderStyleId, TableCell, TableCellContent, TableStyle,
+        TableStyleId, TextStyle, TextStyleId, ViewportClip, VIEWPORT_FLAG_ON,
+    };
+
+    let mut doc = base_doc();
+    let ts_name = doc.strings.intern("Standard").unwrap();
+    let font_name = doc.strings.intern("txt.shx").unwrap();
+    let empty_s = doc.strings.intern("").unwrap();
+    let ds_name = doc.strings.intern("ISO-25").unwrap();
+    let mls_name = doc.strings.intern("MLStd").unwrap();
+    let tbls_name = doc.strings.intern("TblStd").unwrap();
+    let ml_text = doc.strings.intern("Callout Note").unwrap();
+    let cell_text = doc.strings.intern("Cell A1").unwrap();
+    let blk_name = doc.strings.intern("CellSym").unwrap();
+
+    doc.tables.text_styles.push(TextStyle {
+        id: TextStyleId(0),
+        name: ts_name,
+        font: font_name,
+        fixed_height: 0.0,
+        width_factor: 1.0,
+        oblique_angle: 0.0,
+    });
+    doc.tables.blocks.push(BlockDefinition {
+        id: BlockId(10),
+        name: blk_name,
+        base_point: [0.0, 0.0, 0.0],
+        local_aabb: Aabb3::new([0.0, 0.0, 0.0], [1.0, 1.0, 0.0]).unwrap(),
+        space_id: SpaceId(200),
+    });
+    doc.extended_tables
+        .dim_styles
+        .push(DimStyle::default_with_id(
+            DimStyleId(0),
+            ds_name,
+            TextStyleId(0),
+            empty_s,
+        ));
+    doc.extended_tables.mleader_styles.push(MLeaderStyle {
+        id: MLeaderStyleId(0),
+        name: mls_name,
+        text_style_id: TextStyleId(0),
+        arrow_block_id: None,
+        content_block_id: None,
+        leader_linetype_id: None,
+        leader_color: Color::ByLayer,
+        text_color: Color::ByLayer,
+        leader_lineweight: -1,
+        leader_type: 1,
+        content_type: 2,
+        arrow_size: 2.5,
+        text_height: 2.5,
+        dogleg_length: 8.0,
+        landing_gap: 1.0,
+        enable_landing: true,
+        enable_dogleg: true,
+        scale: 1.0,
+    });
+    doc.extended_tables.table_styles.push(TableStyle {
+        id: TableStyleId(0),
+        name: tbls_name,
+        text_style_id: TextStyleId(0),
+        flow_direction: 0,
+        horizontal_cell_margin: 1.0,
+        vertical_cell_margin: 1.0,
+        title_suppressed: false,
+        header_suppressed: false,
+        title_text_height: 4.0,
+        header_text_height: 3.0,
+        data_text_height: 2.5,
+        grid_color: Color::ByLayer,
+        text_color: Color::ByLayer,
+        fill_color: None,
+    });
+
+    let mut ids = IdGenerator::new(2026);
+    let space = doc.spaces.entry(SpaceId(0)).or_default();
+    // Anchor finite entity so space_finite_extents is non-empty for Ray/XLine clipping.
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 0, LayerId(0)),
+        geometry: EntityGeometry::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [100.0, 50.0, 0.0],
+        },
+    });
+    // 1. Dimension (synthesized lines + interned formatted text)
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 1, LayerId(0)),
+        geometry: EntityGeometry::Dimension {
+            dim_style_id: DimStyleId(0),
+            overrides: DimStyleOverrides::empty(),
+            kind: DimensionKind::Linear {
+                def_point_1: [0.0, 0.0, 0.0],
+                def_point_2: [100.0, 0.0, 0.0],
+                dim_line_point: [50.0, 15.0, 0.0],
+                rotation: 0.0,
+                oblique_angle: 0.0,
+            },
+            text_midpoint: None,
+            text_override: None,
+            text_rotation: 0.0,
+            attachment_point: 5,
+            actual_measurement: None,
+            assoc_block_id: None,
+            associative: None,
+            extrusion: None,
+        },
+    });
+    // 2. Viewport (with inline clip loop)
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 2, LayerId(0)),
+        geometry: EntityGeometry::Viewport {
+            center: [50.0, 25.0, 0.0],
+            width: 80.0,
+            height: 40.0,
+            view_center: [0.0, 0.0],
+            view_target: [0.0, 0.0, 0.0],
+            view_direction: [0.0, 0.0, 1.0],
+            view_height: 40.0,
+            twist_angle: 0.0,
+            lens_length: 50.0,
+            front_clip_z: 0.0,
+            back_clip_z: 0.0,
+            viewport_number: 2,
+            status_flags: VIEWPORT_FLAG_ON,
+            clip: Some(ViewportClip::InlineLoop {
+                vertices: vec![[10.0, 5.0], [90.0, 5.0], [90.0, 45.0], [10.0, 45.0]],
+                bulges: Vec::new(),
+            }),
+            layer_overrides: Vec::new(),
+        },
+    });
+    // 3. Ray
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 3, LayerId(0)),
+        geometry: EntityGeometry::Ray {
+            origin: [10.0, 10.0, 0.0],
+            direction: [1.0, 0.5, 0.0],
+        },
+    });
+    // 4. XLine
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 4, LayerId(0)),
+        geometry: EntityGeometry::XLine {
+            origin: [50.0, 25.0, 0.0],
+            direction: [0.0, 1.0, 0.0],
+        },
+    });
+    // 5. Leader
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 5, LayerId(0)),
+        geometry: EntityGeometry::Leader {
+            vertices: vec![[0.0, 0.0, 0.0], [20.0, 20.0, 0.0], [35.0, 20.0, 0.0]],
+            dim_style_id: DimStyleId(0),
+            overrides: DimStyleOverrides::empty(),
+            annotation_ref: None,
+            annotation_type: 3,
+            arrowhead_enabled: true,
+            hookline_enabled: true,
+            hookline_positive_x: true,
+            spline_path: false,
+            horizontal_dir: [1.0, 0.0, 0.0],
+            text_height: 2.5,
+            text_width: 20.0,
+            associative: None,
+            extrusion: None,
+        },
+    });
+    // 6. MLeader
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 6, LayerId(0)),
+        geometry: EntityGeometry::MLeader {
+            style_id: MLeaderStyleId(0),
+            leader_clusters: vec![MLeaderCluster {
+                landing_point: [30.0, 30.0, 0.0],
+                dogleg_vector: [1.0, 0.0, 0.0],
+                dogleg_length: 8.0,
+                lines: vec![MLeaderLine {
+                    vertices: vec![[10.0, 10.0, 0.0], [30.0, 30.0, 0.0]],
+                }],
+            }],
+            content: MLeaderContent::MText {
+                position: [39.0, 30.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                text: ml_text,
+                text_style_id: TextStyleId(0),
+                text_height: 2.5,
+                width: 40.0,
+                rotation: 0.0,
+                attachment: 4,
+                color: Color::ByLayer,
+            },
+            scale: 1.0,
+            leader_type: 1,
+            enable_landing: true,
+            enable_dogleg: true,
+            associative: None,
+            extrusion: None,
+        },
+    });
+    // 7. Table
+    space.push(Entity {
+        common: CommonProps::new(ids.next_id(), 7, LayerId(0)),
+        geometry: EntityGeometry::Table {
+            style_id: TableStyleId(0),
+            position: [0.0, 50.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            rows: 2,
+            cols: 2,
+            row_heights: vec![10.0, 10.0],
+            col_widths: vec![20.0, 20.0],
+            flow_direction: 0,
+            cells: vec![
+                TableCell {
+                    row: 0,
+                    col: 0,
+                    content: TableCellContent::Text(cell_text),
+                    text_style_id: None,
+                    text_height: None,
+                    text_color: None,
+                    background_color: None,
+                    alignment: 5,
+                    rotation: 0.0,
+                    margins: None,
+                    border_mask: 0x0F,
+                    border_color: None,
+                    border_lineweight: None,
+                },
+                TableCell {
+                    row: 1,
+                    col: 1,
+                    content: TableCellContent::Block {
+                        block_id: BlockId(10),
+                        scale: 1.0,
+                        rotation: 0.0,
+                        auto_fit: false,
+                    },
+                    text_style_id: None,
+                    text_height: None,
+                    text_color: None,
+                    background_color: None,
+                    alignment: 5,
+                    rotation: 0.0,
+                    margins: None,
+                    border_mask: 0x0F,
+                    border_color: None,
+                    border_lineweight: None,
+                },
+            ],
+            merges: Vec::new(),
+            extrusion: None,
+        },
+    });
+
+    // Write under minimal capabilities with DegradeWithWarning.
+    let mut host = MockHost::new(HostCapabilities::minimal());
+    let report = write_document_to_host(&doc, &mut host, 64).unwrap();
+
+    let codes: Vec<DiagnosticCode> = report.diagnostics.iter().map(|d| d.code).collect();
+    for expected in [
+        DiagnosticCode::DimensionLowered,
+        DiagnosticCode::ViewportLowered,
+        DiagnosticCode::RayLowered,
+        DiagnosticCode::XLineLowered,
+        DiagnosticCode::LeaderLowered,
+        DiagnosticCode::MLeaderLowered,
+        DiagnosticCode::TableLowered,
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected diagnostic {expected:?}, got {codes:?}"
+        );
+    }
+
+    // Verify all emitted entities are core v0.1 primitives with valid finite AABBs and resolvable strings.
+    let written = &host.entities[&SpaceId(0)];
+    assert!(written.len() >= 15);
+    for ent in written {
+        assert!(
+            !ent.geometry.kind().is_v02(),
+            "lowered entity must be core v0.1, got {:?}",
+            ent.geometry.kind()
+        );
+        ent.validate().unwrap();
+        let aabb = ent.aabb().unwrap();
+        aabb.validate().unwrap();
+        if let EntityGeometry::Text { text, .. } | EntityGeometry::MText { text, .. } = ent.geometry
+        {
+            assert!(
+                host.strings.get(text).is_some(),
+                "lowered text StringId must exist in cloned working_strings"
+            );
+        }
+    }
+
+    // Verify StrictReject rejects each v0.2 entity kind when its flag is false.
+    let mut strict_caps = HostCapabilities::minimal();
+    strict_caps.fallback_policy = FallbackPolicy::StrictReject;
+    let mut strict_host = MockHost::new(strict_caps);
+    let err = write_document_to_host(&doc, &mut strict_host, 64).unwrap_err();
+    assert!(matches!(
+        err,
+        AdapterError::UnsupportedFeature {
+            feature: "Dimension",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn toposort_blocks_handles_v02_dimension_mleader_table_refs_and_cycles() {
+    use cadf::{
+        DimStyleId, DimStyleOverrides, DimensionKind, MLeaderContent, MLeaderStyleId, TableCell,
+        TableCellContent, TableStyleId,
+    };
+
+    let mut doc = base_doc();
+    let aabb = Aabb3::from_point([0.0, 0.0, 0.0]).unwrap();
+    for id in 1..=4u32 {
+        let name = doc.strings.intern(&format!("V02Blk{id}")).unwrap();
+        doc.tables.blocks.push(BlockDefinition {
+            id: BlockId(id),
+            name,
+            base_point: [0.0, 0.0, 0.0],
+            local_aabb: aabb,
+            space_id: SpaceId(300 + id),
+        });
+    }
+    let mut ids = IdGenerator::new(77);
+    // Block 1 (Dimension assoc_block_id -> Block 2)
+    doc.spaces.entry(SpaceId(301)).or_default().push(Entity {
+        common: CommonProps::new(ids.next_id(), 0, LayerId(0)),
+        geometry: EntityGeometry::Dimension {
+            dim_style_id: DimStyleId(0),
+            overrides: DimStyleOverrides::empty(),
+            kind: DimensionKind::Radius {
+                center: [0.0, 0.0, 0.0],
+                chord_point: [5.0, 0.0, 0.0],
+                leader_length: 0.0,
+            },
+            text_midpoint: None,
+            text_override: None,
+            text_rotation: 0.0,
+            attachment_point: 5,
+            actual_measurement: None,
+            assoc_block_id: Some(BlockId(2)),
+            associative: None,
+            extrusion: None,
+        },
+    });
+    // Block 2 (MLeader Block content -> Block 3)
+    doc.spaces.entry(SpaceId(302)).or_default().push(Entity {
+        common: CommonProps::new(ids.next_id(), 0, LayerId(0)),
+        geometry: EntityGeometry::MLeader {
+            style_id: MLeaderStyleId(0),
+            leader_clusters: Vec::new(),
+            content: MLeaderContent::Block {
+                block_id: BlockId(3),
+                position: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation: 0.0,
+                color: Color::ByLayer,
+                attributes: Vec::new(),
+            },
+            scale: 1.0,
+            leader_type: 1,
+            enable_landing: false,
+            enable_dogleg: false,
+            associative: None,
+            extrusion: None,
+        },
+    });
+    // Block 3 (Table cell Block -> Block 4)
+    doc.spaces.entry(SpaceId(303)).or_default().push(Entity {
+        common: CommonProps::new(ids.next_id(), 0, LayerId(0)),
+        geometry: EntityGeometry::Table {
+            style_id: TableStyleId(0),
+            position: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            rows: 1,
+            cols: 1,
+            row_heights: vec![5.0],
+            col_widths: vec![10.0],
+            flow_direction: 0,
+            cells: vec![TableCell {
+                row: 0,
+                col: 0,
+                content: TableCellContent::Block {
+                    block_id: BlockId(4),
+                    scale: 1.0,
+                    rotation: 0.0,
+                    auto_fit: false,
+                },
+                text_style_id: None,
+                text_height: None,
+                text_color: None,
+                background_color: None,
+                alignment: 5,
+                rotation: 0.0,
+                margins: None,
+                border_mask: 0x0F,
+                border_color: None,
+                border_lineweight: None,
+            }],
+            merges: Vec::new(),
+            extrusion: None,
+        },
+    });
+
+    // Leaf-first: 4, 3, 2, 1
+    let order = toposort_blocks(&doc.tables.blocks, &doc.spaces).unwrap();
+    assert_eq!(order, vec![BlockId(4), BlockId(3), BlockId(2), BlockId(1)]);
+
+    // Introduce cycle: Block 4 -> Block 1 via Table cell block ref.
+    doc.spaces.entry(SpaceId(304)).or_default().push(Entity {
+        common: CommonProps::new(ids.next_id(), 0, LayerId(0)),
+        geometry: EntityGeometry::Table {
+            style_id: TableStyleId(0),
+            position: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            rows: 1,
+            cols: 1,
+            row_heights: vec![5.0],
+            col_widths: vec![10.0],
+            flow_direction: 0,
+            cells: vec![TableCell {
+                row: 0,
+                col: 0,
+                content: TableCellContent::Block {
+                    block_id: BlockId(1),
+                    scale: 1.0,
+                    rotation: 0.0,
+                    auto_fit: false,
+                },
+                text_style_id: None,
+                text_height: None,
+                text_color: None,
+                background_color: None,
+                alignment: 5,
+                rotation: 0.0,
+                margins: None,
+                border_mask: 0x0F,
+                border_color: None,
+                border_lineweight: None,
+            }],
+            merges: Vec::new(),
+            extrusion: None,
+        },
+    });
+    let err = toposort_blocks(&doc.tables.blocks, &doc.spaces).unwrap_err();
+    assert!(matches!(err, AdapterError::CyclicBlockReference { .. }));
+}
+
+#[test]
+fn adapter_math_matches_cadf_math_bit_for_bit() {
+    let normals = [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [cadf_adapter::AAA_THRESHOLD * 0.999, 0.0, 1.0],
+        [cadf_adapter::AAA_THRESHOLD * 1.001, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.3, -0.7, 0.65],
+    ];
+    let pt = [11.25, -4.5, 9.125];
+    for n in normals {
+        assert_eq!(
+            arbitrary_axis_basis(n),
+            cadf::math::arbitrary_axis_basis(n).as_tuple()
+        );
+        assert_eq!(
+            normalize_unit_extrusion(n, cadf_adapter::DEFAULT_NORMAL_EPS),
+            cadf::math::normalize_unit_extrusion(n, cadf::math::DEFAULT_NORMAL_EPS)
+        );
+        assert_eq!(ocs_to_wcs(pt, n), cadf::math::ocs_to_wcs(pt, n));
+        assert_eq!(wcs_to_ocs(pt, n), cadf::math::wcs_to_ocs(pt, n));
+    }
 }

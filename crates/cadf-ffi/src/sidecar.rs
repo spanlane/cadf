@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use cadf::{
     decode_extensions_chunk, encode_extensions_chunk, verify_xxh3_64, xxh3_64, Aabb3, BindingKind,
-    BlockId, ExtensionDecl, ExtensionRecord, LayerId, LayoutKind, Limits, LinetypeId, RefKind,
-    SpaceId, TextStyleId, TypedRef, WorkBudget,
+    BlockId, DimStyleId, ExtensionDecl, ExtensionRecord, LayerId, LayoutKind, Limits, LinetypeId,
+    MLeaderStyleId, RefKind, SpaceId, TableStyleId, TextStyleId, TypedRef, WorkBudget,
 };
 
 use crate::error::{CadfStatus, FfiError, FfiResult};
@@ -18,8 +18,9 @@ use crate::types::{
 
 /// Four-byte magic prefix for the deterministic D2 Host-DB sidecar blob.
 const SIDECAR_MAGIC: [u8; 4] = *b"CSDC";
-/// Wire version for the D2 Host-DB sidecar blob (v2 adds table name maps & AABB/extents metadata).
-const SIDECAR_VERSION: u16 = 2;
+/// Wire version for the D2 Host-DB sidecar blob (v2 adds core table name maps & AABB/extents;
+/// v3 adds v0.2 extended style table ID<->name maps for DimStyle/MLeaderStyle/TableStyle).
+const SIDECAR_VERSION: u16 = 3;
 /// Space kind tag for `LayoutKind::ModelSpace` in v2 sidecar space maps.
 const SIDECAR_SPACE_MODEL: u8 = 0;
 /// Space kind tag for `LayoutKind::PaperSpace` in v2 sidecar space maps.
@@ -607,12 +608,16 @@ fn is_zero_aabb(aabb: &Aabb3) -> bool {
     aabb.min == [0.0, 0.0, 0.0] && aabb.max == [0.0, 0.0, 0.0]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remap_typed_refs(
     refs: &mut [TypedRef],
     layer_remap: &BTreeMap<u32, LayerId>,
     linetype_remap: &BTreeMap<u32, LinetypeId>,
     text_style_remap: &BTreeMap<u32, TextStyleId>,
     block_remap: &BTreeMap<u32, BlockId>,
+    dim_style_remap: &BTreeMap<u32, DimStyleId>,
+    mleader_style_remap: &BTreeMap<u32, MLeaderStyleId>,
+    table_style_remap: &BTreeMap<u32, TableStyleId>,
 ) {
     for r in refs {
         match r.kind {
@@ -633,6 +638,21 @@ fn remap_typed_refs(
             }
             RefKind::BlockDef => {
                 if let Some(&new_id) = block_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            RefKind::DimStyle => {
+                if let Some(&new_id) = dim_style_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            RefKind::MLeaderStyle => {
+                if let Some(&new_id) = mleader_style_remap.get(&(r.target_id as u32)) {
+                    r.target_id = u64::from(new_id.0);
+                }
+            }
+            RefKind::TableStyle => {
+                if let Some(&new_id) = table_style_remap.get(&(r.target_id as u32)) {
                     r.target_id = u64::from(new_id.0);
                 }
             }
@@ -809,6 +829,34 @@ pub unsafe extern "C" fn cadf_doc_export_sidecar_bytes(
             write_aabb3(&mut body, &extents);
         }
 
+        // v3 section: v0.2 extended style table ID -> name maps.
+        let mut dim_style_names: Vec<(u32, &str)> = inner
+            .extended_tables
+            .dim_styles
+            .iter()
+            .map(|s| (s.id.0, inner.strings.get(s.name).unwrap_or("")))
+            .collect();
+        dim_style_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &dim_style_names, "dim style name")?;
+
+        let mut mleader_style_names: Vec<(u32, &str)> = inner
+            .extended_tables
+            .mleader_styles
+            .iter()
+            .map(|s| (s.id.0, inner.strings.get(s.name).unwrap_or("")))
+            .collect();
+        mleader_style_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &mleader_style_names, "mleader style name")?;
+
+        let mut table_style_names: Vec<(u32, &str)> = inner
+            .extended_tables
+            .table_styles
+            .iter()
+            .map(|s| (s.id.0, inner.strings.get(s.name).unwrap_or("")))
+            .collect();
+        table_style_names.sort_unstable_by_key(|&(id, _)| id);
+        write_id_name_map(&mut body, &table_style_names, "table style name")?;
+
         let checksum = xxh3_64(&body);
         let mut out = Vec::with_capacity(16 + body.len());
         out.extend_from_slice(&SIDECAR_MAGIC);
@@ -861,7 +909,7 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
             ));
         }
         let version = cur.read_u16()?;
-        if version != 1 && version != SIDECAR_VERSION {
+        if version != 1 && version != 2 && version != SIDECAR_VERSION {
             return Err(FfiError::new(
                 CadfStatus::CadfErrUnsupported,
                 format!("unsupported sidecar version: {version}"),
@@ -910,6 +958,9 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
         let mut old_spaces: Vec<(u32, u8, String)> = Vec::new();
         let mut old_block_aabbs: Vec<(String, Aabb3)> = Vec::new();
         let mut old_layout_extents: Vec<(u8, String, Aabb3)> = Vec::new();
+        let mut old_dim_styles: Vec<(u32, String)> = Vec::new();
+        let mut old_mleader_styles: Vec<(u32, String)> = Vec::new();
+        let mut old_table_styles: Vec<(u32, String)> = Vec::new();
 
         if version >= 2 {
             old_layers = read_id_name_map(&mut cur, "layer name")?;
@@ -942,6 +993,11 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
                 let extents = cur.read_aabb3()?;
                 old_layout_extents.push((kind, name, extents));
             }
+        }
+        if version >= 3 {
+            old_dim_styles = read_id_name_map(&mut cur, "dim style name")?;
+            old_mleader_styles = read_id_name_map(&mut cur, "mleader style name")?;
+            old_table_styles = read_id_name_map(&mut cur, "table style name")?;
         }
 
         if cur.remaining() != 0 {
@@ -1126,6 +1182,66 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
                 }
             }
 
+            let mut dim_style_remap: BTreeMap<u32, DimStyleId> = BTreeMap::new();
+            for (old_id, name) in &old_dim_styles {
+                let found = inner
+                    .extended_tables
+                    .dim_styles
+                    .iter()
+                    .find(|s| inner.strings.get(s.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.extended_tables.dim_styles.iter().find(|s| {
+                            inner
+                                .strings
+                                .get(s.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(s) = found {
+                    dim_style_remap.insert(*old_id, s.id);
+                }
+            }
+
+            let mut mleader_style_remap: BTreeMap<u32, MLeaderStyleId> = BTreeMap::new();
+            for (old_id, name) in &old_mleader_styles {
+                let found = inner
+                    .extended_tables
+                    .mleader_styles
+                    .iter()
+                    .find(|s| inner.strings.get(s.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.extended_tables.mleader_styles.iter().find(|s| {
+                            inner
+                                .strings
+                                .get(s.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(s) = found {
+                    mleader_style_remap.insert(*old_id, s.id);
+                }
+            }
+
+            let mut table_style_remap: BTreeMap<u32, TableStyleId> = BTreeMap::new();
+            for (old_id, name) in &old_table_styles {
+                let found = inner
+                    .extended_tables
+                    .table_styles
+                    .iter()
+                    .find(|s| inner.strings.get(s.name) == Some(name.as_str()))
+                    .or_else(|| {
+                        inner.extended_tables.table_styles.iter().find(|s| {
+                            inner
+                                .strings
+                                .get(s.name)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        })
+                    });
+                if let Some(s) = found {
+                    table_style_remap.insert(*old_id, s.id);
+                }
+            }
+
             // 3. Remap custom entities and extension record typed refs to new numeric IDs.
             for env in &mut decoded_ext.custom_entities {
                 if let Some(&new_lid) = layer_remap.get(&env.layer_id.0) {
@@ -1140,6 +1256,9 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
                     &linetype_remap,
                     &text_style_remap,
                     &block_remap,
+                    &dim_style_remap,
+                    &mleader_style_remap,
+                    &table_style_remap,
                 );
             }
             for rec in &mut decoded_ext.records {
@@ -1149,6 +1268,9 @@ pub unsafe extern "C" fn cadf_doc_import_sidecar_bytes(
                     &linetype_remap,
                     &text_style_remap,
                     &block_remap,
+                    &dim_style_remap,
+                    &mleader_style_remap,
+                    &table_style_remap,
                 );
             }
 

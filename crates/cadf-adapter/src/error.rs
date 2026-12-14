@@ -33,6 +33,20 @@ pub enum DiagnosticCode {
     BulgeSubdivided,
     /// A `BlockInsert` `MINSERT` grid was expanded into individual `BlockInsert` instances.
     MinsertExpanded,
+    /// A `Dimension` entity was lowered to a block insert or primitive lines/text.
+    DimensionLowered,
+    /// A `Viewport` entity was lowered to a closed PaperSpace frame `LwPolyline`.
+    ViewportLowered,
+    /// A `Ray` entity was clipped to a finite `Line`.
+    RayLowered,
+    /// An `XLine` entity was clipped to a finite `Line`.
+    XLineLowered,
+    /// A `Leader` entity was lowered to a `Polyline3d` (+ optional arrowhead segments).
+    LeaderLowered,
+    /// An `MLeader` entity was lowered to leader polylines + content primitive.
+    MLeaderLowered,
+    /// A `Table` entity was lowered to grid lines + cell text/block primitives.
+    TableLowered,
     /// A `CustomEntityEnvelope` was degraded to its proxy geometry.
     CustomEntityProxied,
     /// A host `$INSUNITS` code had no direct CADF `Units` mapping and fell back to `Unitless`.
