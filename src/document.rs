@@ -664,6 +664,7 @@ impl Document {
         let mut saw_strings = false;
         let mut saw_metadata = false;
         let mut saw_tables = false;
+        let mut saw_extended_tables = false;
         let mut saw_extensions = false;
 
         for entry in &chunks {
@@ -698,7 +699,13 @@ impl Document {
                     saw_tables = true;
                 }
                 ChunkKind::ExtendedTables => {
+                    if saw_extended_tables {
+                        return Err(Error::InvalidData(
+                            "duplicate ExtendedTables chunk in container",
+                        ));
+                    }
                     doc.extended_tables = ExtendedTables::decode(&payload, &limits, &mut budget)?;
+                    saw_extended_tables = true;
                 }
                 ChunkKind::Extension => {
                     if saw_extensions {
@@ -1686,6 +1693,17 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                 }
             }
             ChunkKind::SpatialTile => {
+                if superblock.version == FormatVersion::V0_1
+                    && crate::writer::spatial_tile_requires_v02(&decoded)
+                {
+                    report.push_error(
+                        "v01_version_envelope_violation",
+                        format!(
+                            "tile chunk {} uses v0.2 CSPT/CTIL framing in FormatVersion 0.1",
+                            entry.chunk_id
+                        ),
+                    );
+                }
                 match SpatialTile::decode(&decoded, &limits, &mut work_budget) {
                     Ok(tile) => {
                         decoded_tiles.insert(entry.chunk_id, tile);
@@ -1769,6 +1787,15 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
         }
 
         let tile_has_finite_core = tile.entities.iter().any(|e| !e.is_unbounded());
+        let tile_has_finite_custom = tile.header.tier == SpatialTier::Oversized
+            && extensions.as_ref().is_some_and(|ext| {
+                ext.custom_entities.iter().any(|env| {
+                    env.space_id == tile.header.space_id
+                        && (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) == 0
+                        && aabb_encloses(&tile.header.aabb, &env.aabb)
+                })
+            });
+        let tile_has_finite_item = tile_has_finite_core || tile_has_finite_custom;
         for entity in &tile.entities {
             if !seen_core_entity_ids.insert(entity.common.entity_id) {
                 report.push_error(
@@ -1819,10 +1846,10 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
             }
             match entity.aabb_with_context(verify_tables, verify_strings) {
                 Ok(ent_aabb) => {
-                    // For Tier 0 tiles mixing finite entities and unbounded entities, tile.header.aabb
-                    // is the union of finite items only; only check anchor enclosure when no finite
-                    // items exist in the tile.
-                    let check_enclosure = !entity.is_unbounded() || !tile_has_finite_core;
+                    // For Tier 0 tiles mixing finite entities (core or custom) and unbounded
+                    // entities, tile.header.aabb is the union of finite items only; only check
+                    // anchor enclosure when no finite items exist in the tile.
+                    let check_enclosure = !entity.is_unbounded() || !tile_has_finite_item;
                     if check_enclosure && !aabb_encloses(&tile.header.aabb, &ent_aabb) {
                         report.push_error(
                             "tile_aabb_mismatch",
@@ -2109,7 +2136,11 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
             );
         }
         if let Some(proxy_chunk_id) = env.proxy_geometry_ref {
-            if !is_blob_chunk_id(proxy_chunk_id) || !toc_chunk_ids.contains(&proxy_chunk_id) {
+            let is_blob_toc_entry = toc
+                .chunks
+                .iter()
+                .any(|c| c.chunk_id == proxy_chunk_id && c.kind == ChunkKind::Blob);
+            if !is_blob_chunk_id(proxy_chunk_id) || !is_blob_toc_entry {
                 report.push_error(
                     "custom_entity_missing_proxy_chunk",
                     format!(

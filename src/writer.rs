@@ -338,7 +338,7 @@ impl<'a> SnapshotWriter<'a> {
 
 /// Inspects an uncompressed `CSPT` spatial tile payload to detect whether it requires v0.2
 /// (`TILE_FLAG_HAS_UNBOUNDED` in header byte 7 or an embedded `CTIL v2` entity payload).
-fn spatial_tile_requires_v02(raw: &[u8]) -> bool {
+pub(crate) fn spatial_tile_requires_v02(raw: &[u8]) -> bool {
     // 4 (magic) + 2 (version) + 114 (fixed header: tier, flags, space_id, count, aabb, rtc, mask) + 4 (overflow_count)
     if raw.len() < 124 || raw.get(0..4) != Some(&SPATIAL_TILE_MAGIC[..]) {
         return false;
