@@ -108,6 +108,17 @@ bool normalize_extrusion(const AcGeVector3d& normal, std::array<double, 3>& out_
     return true;
 }
 
+struct TableStyleDefaults {
+    std::uint32_t text_style_id = 0;
+    double title_text_height = 0.25;
+    double header_text_height = 0.18;
+    double data_text_height = 0.18;
+    CadfColor text_color{};
+    CadfColor grid_color{};
+    bool title_suppressed = false;
+    bool header_suppressed = false;
+};
+
 struct ExportTables {
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> linetypes;
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> text_styles;
@@ -116,6 +127,7 @@ struct ExportTables {
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> dim_styles;
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> mleader_styles;
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> table_styles;
+    std::unordered_map<AcDbObjectId, TableStyleDefaults, ObjectIdHash> table_style_defaults;
     std::unordered_set<std::uint32_t> used_space_ids;
     std::unordered_set<std::uint64_t> used_entity_ids;
     std::uint32_t next_space_id = 1;
@@ -865,7 +877,7 @@ bool export_table_styles(AcDbDatabase* db, CadfDoc* doc, ExportTables& tables, s
         info.title_text_height = finite_pos(rec->textHeight(AcDb::kTitleRow), 0.25);
         info.header_text_height = finite_pos(rec->textHeight(AcDb::kHeaderRow), 0.18);
         info.data_text_height = finite_pos(rec->textHeight(AcDb::kDataRow), 0.18);
-        info.grid_color = from_accm_color(rec->gridColor(AcDb::kHorzTop, AcDb::kDataRow));
+        info.grid_color = from_accm_color(table_style_grid_color(rec.object()));
         info.text_color = from_accm_color(rec->color(AcDb::kDataRow));
         info.has_fill_color = !rec->isBackgroundColorNone(AcDb::kDataRow);
         if (info.has_fill_color) {
@@ -878,6 +890,16 @@ bool export_table_styles(AcDbDatabase* db, CadfDoc* doc, ExportTables& tables, s
             return false;
         }
         tables.table_styles[rec->objectId()] = id;
+        tables.table_style_defaults[rec->objectId()] = TableStyleDefaults{
+            info.text_style_id,
+            info.title_text_height,
+            info.header_text_height,
+            info.data_text_height,
+            info.text_color,
+            info.grid_color,
+            info.title_suppressed,
+            info.header_suppressed,
+        };
         if (!have_default || id == 0) {
             tables.default_table_style_id = id;
             have_default = true;
@@ -1203,7 +1225,7 @@ bool export_space_entities(CadfDoc* doc,
             continue;
         }
         if (auto* vp = AcDbViewport::cast(ent.object())) {
-            if (vp->number() == 1) {
+            if (vp->number() == 1 && !read_entity_id(vp).has_value()) {
                 continue;
             }
         }
@@ -1995,7 +2017,7 @@ bool export_space_entities(CadfDoc* doc,
             continue;
         }
         if (auto* vp_check = AcDbViewport::cast(ent.object())) {
-            if (vp_check->number() == 1) {
+            if (vp_check->number() == 1 && !read_entity_id(vp_check).has_value()) {
                 continue;
             }
         }
@@ -2390,20 +2412,45 @@ bool export_space_entities(CadfDoc* doc,
                             }
                         }
 
+                        const auto tsd_it = tables.table_style_defaults.find(tbl->tableStyle());
+                        const TableStyleDefaults* tsd =
+                            (tsd_it != tables.table_style_defaults.end()) ? &tsd_it->second : nullptr;
+                        auto same_cadf_color = [](const CadfColor& a, const CadfColor& b) {
+                            return a.tag == b.tag && a.r == b.r && a.g == b.g && a.b == b.b;
+                        };
+                        double row_default_th = 0.0;
+                        if (tsd != nullptr) {
+                            if (r == 0 && !tsd->title_suppressed) {
+                                row_default_th = tsd->title_text_height;
+                            } else if ((r == 1 && !tsd->title_suppressed && !tsd->header_suppressed) ||
+                                       (r == 0 && tsd->title_suppressed && !tsd->header_suppressed)) {
+                                row_default_th = tsd->header_text_height;
+                            } else {
+                                row_default_th = tsd->data_text_height;
+                            }
+                        }
+
                         if (auto st_it = tables.text_styles.find(tbl->textStyle(ri, ci));
                             st_it != tables.text_styles.end()) {
-                            cell.has_text_style_id = true;
-                            cell.text_style_id = st_it->second;
+                            if (tsd == nullptr || st_it->second != tsd->text_style_id) {
+                                cell.has_text_style_id = true;
+                                cell.text_style_id = st_it->second;
+                            }
                         }
                         const double th = tbl->textHeight(ri, ci);
                         if (std::isfinite(th) && th > 0.0) {
-                            cell.has_text_height = true;
-                            cell.text_height = th;
+                            if (tsd == nullptr || std::fabs(th - row_default_th) > 1e-9) {
+                                cell.has_text_height = true;
+                                cell.text_height = th;
+                            }
                         }
                         const AcCmColor tc = tbl->contentColor(ri, ci);
                         if (!tc.isByLayer()) {
-                            cell.has_text_color = true;
-                            cell.text_color = from_accm_color(tc);
+                            const CadfColor c_tc = from_accm_color(tc);
+                            if (tsd == nullptr || !same_cadf_color(c_tc, tsd->text_color)) {
+                                cell.has_text_color = true;
+                                cell.text_color = c_tc;
+                            }
                         }
                         if (!tbl->isBackgroundColorNone(ri, ci)) {
                             cell.has_background_color = true;
@@ -2418,12 +2465,15 @@ bool export_space_entities(CadfDoc* doc,
                         cell.border_mask = bmask;
 
                         const AcCmColor bc = table_cell_grid_color(tbl, ri, ci, AcDb::kTopMask);
-                        if (!bc.isByLayer()) {
-                            cell.has_border_color = true;
-                            cell.border_color = from_accm_color(bc);
+                        if (!bc.isByLayer() && !bc.isByBlock()) {
+                            const CadfColor c_bc = from_accm_color(bc);
+                            if (tsd == nullptr || !same_cadf_color(c_bc, tsd->grid_color)) {
+                                cell.has_border_color = true;
+                                cell.border_color = c_bc;
+                            }
                         }
                         const AcDb::LineWeight blw = table_cell_grid_lineweight(tbl, ri, ci, AcDb::kTopMask);
-                        if (blw != AcDb::kLnWtByLayer) {
+                        if (blw != AcDb::kLnWtByLayer && blw != AcDb::kLnWtByBlock) {
                             cell.has_border_lineweight = true;
                             cell.border_lineweight = static_cast<std::int16_t>(blw);
                         }
@@ -2563,11 +2613,11 @@ bool export_space_entities(CadfDoc* doc,
 
                 std::string ovr_pf;
                 CadfDimStyleOverrides ovr{};
-                AcDbDimStyleTableRecord* ovr_rec = nullptr;
+                AcDbDimStyleTableRecord* ovr_rec = new AcDbDimStyleTableRecord();
                 if (dim->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
                     ovr = extract_dim_style_overrides(ovr_rec, ds_oid, tables, ovr_pf);
-                    delete ovr_rec;
                 }
+                delete ovr_rec;
 
                 const bool has_tm = !dim->isUsingDefaultTextPosition();
                 const AcGePoint3d tm = dim->textPosition();
@@ -2615,7 +2665,7 @@ bool export_space_entities(CadfDoc* doc,
                 handled = true;
             }
         } else if (auto* vp = AcDbViewport::cast(ent.object())) {
-            if (vp->number() != 1) {
+            if (vp->number() != 1 || read_entity_id(vp).has_value()) {
                 const AcGePoint3d center = vp->centerPoint();
                 const AcGePoint2d vc = vp->viewCenter();
                 const AcGePoint3d vt = vp->viewTarget();
@@ -2762,11 +2812,11 @@ bool export_space_entities(CadfDoc* doc,
 
                 std::string ovr_pf;
                 CadfDimStyleOverrides ovr{};
-                AcDbDimStyleTableRecord* ovr_rec = nullptr;
+                AcDbDimStyleTableRecord* ovr_rec = new AcDbDimStyleTableRecord();
                 if (ldr->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
                     ovr = extract_dim_style_overrides(ovr_rec, ds_oid, tables, ovr_pf);
-                    delete ovr_rec;
                 }
+                delete ovr_rec;
 
                 bool has_aref = false;
                 std::uint64_t aref = 0;
@@ -2969,6 +3019,107 @@ bool export_space_entities(CadfDoc* doc,
     return true;
 }
 
+bool inspect_sidecar_v02_tables(
+    const std::vector<std::uint8_t>& bytes,
+    bool& need_dim,
+    bool& need_mleader,
+    bool& need_table) {
+    if (bytes.size() < 16 || std::memcmp(bytes.data(), "CSDC", 4) != 0) {
+        return false;
+    }
+    std::size_t pos = 4;
+    auto read_u16 = [&](std::uint16_t& out) -> bool {
+        if (pos + 2 > bytes.size()) return false;
+        out = static_cast<std::uint16_t>(bytes[pos]) |
+              (static_cast<std::uint16_t>(bytes[pos + 1]) << 8);
+        pos += 2;
+        return true;
+    };
+    auto read_u32 = [&](std::uint32_t& out) -> bool {
+        if (pos + 4 > bytes.size()) return false;
+        out = static_cast<std::uint32_t>(bytes[pos]) |
+              (static_cast<std::uint32_t>(bytes[pos + 1]) << 8) |
+              (static_cast<std::uint32_t>(bytes[pos + 2]) << 16) |
+              (static_cast<std::uint32_t>(bytes[pos + 3]) << 24);
+        pos += 4;
+        return true;
+    };
+    auto skip = [&](std::size_t n) -> bool {
+        if (n > bytes.size() - pos) return false;
+        pos += n;
+        return true;
+    };
+    auto skip_str = [&]() -> bool {
+        std::uint32_t len = 0;
+        return read_u32(len) && skip(len);
+    };
+    auto skip_id_name_map = [&](std::uint32_t& out_count) -> bool {
+        if (!read_u32(out_count)) return false;
+        for (std::uint32_t i = 0; i < out_count; ++i) {
+            if (!skip(4) || !skip_str()) return false;
+        }
+        return true;
+    };
+
+    std::uint16_t version = 0;
+    if (!read_u16(version)) return false;
+    if (!skip(10)) return false;  // reserved (2) + checksum (8)
+
+    // v1 body: ext_bytes, blobs, metadata properties
+    std::uint32_t ext_len = 0;
+    if (!read_u32(ext_len) || !skip(ext_len)) return false;
+    std::uint32_t blob_count = 0;
+    if (!read_u32(blob_count)) return false;
+    for (std::uint32_t i = 0; i < blob_count; ++i) {
+        std::uint32_t blen = 0;
+        if (!skip(8) || !read_u32(blen) || !skip(blen)) return false;
+    }
+    std::uint32_t prop_count = 0;
+    if (!read_u32(prop_count)) return false;
+    for (std::uint32_t i = 0; i < prop_count; ++i) {
+        if (!skip_str() || !skip_str()) return false;
+    }
+
+    if (version < 3) {
+        return true;
+    }
+
+    // v2 body: 4 id->name maps + spaces + block_aabbs + layout_extents
+    std::uint32_t tmp_count = 0;
+    for (int m = 0; m < 4; ++m) {
+        if (!skip_id_name_map(tmp_count)) return false;
+    }
+    std::uint32_t space_count = 0;
+    if (!read_u32(space_count)) return false;
+    for (std::uint32_t i = 0; i < space_count; ++i) {
+        if (!skip(5) || !skip_str()) return false;
+    }
+    std::uint32_t blk_aabb_count = 0;
+    if (!read_u32(blk_aabb_count)) return false;
+    for (std::uint32_t i = 0; i < blk_aabb_count; ++i) {
+        if (!skip_str() || !skip(48)) return false;
+    }
+    std::uint32_t layout_ext_count = 0;
+    if (!read_u32(layout_ext_count)) return false;
+    for (std::uint32_t i = 0; i < layout_ext_count; ++i) {
+        if (!skip(1) || !skip_str() || !skip(48)) return false;
+    }
+
+    // v3 body: dim_style_names, mleader_style_names, table_style_names
+    std::uint32_t dim_count = 0;
+    std::uint32_t mleader_count = 0;
+    std::uint32_t table_count = 0;
+    if (!skip_id_name_map(dim_count) ||
+        !skip_id_name_map(mleader_count) ||
+        !skip_id_name_map(table_count)) {
+        return false;
+    }
+    if (dim_count > 0) need_dim = true;
+    if (mleader_count > 0) need_mleader = true;
+    if (table_count > 0) need_table = true;
+    return true;
+}
+
 }  // namespace
 
 bool cadf_export_from_db(AcDbDatabase* db, const char* path_utf8, std::string& err) {
@@ -3015,22 +3166,62 @@ bool cadf_export_from_db(AcDbDatabase* db, const char* path_utf8, std::string& e
         return false;
     }
 
+    // Restore D2 Host-DB Sidecar first into buffer so we know whether extended style tables
+    // are needed for CSDC v3 remapping or v0.2 entities (keeping pure v0.1 drawings at FormatVersion 0.1).
+    std::vector<std::uint8_t> sidecar_bytes;
+    std::string sidecar_err;
+    const bool has_sidecar = read_sidecar_xrecord(db, sidecar_bytes, sidecar_err) && !sidecar_bytes.empty();
+
+    bool need_dim_styles = false;
+    bool need_mleader_styles = false;
+    bool need_table_styles = false;
+    if (has_sidecar &&
+        !inspect_sidecar_v02_tables(
+            sidecar_bytes, need_dim_styles, need_mleader_styles, need_table_styles)) {
+        // Conservatively export all extended style tables if sidecar header could not be parsed.
+        need_dim_styles = true;
+        need_mleader_styles = true;
+        need_table_styles = true;
+    }
+    if (!(need_dim_styles && need_mleader_styles && need_table_styles)) {
+        for (const SpaceExportJob& job : jobs) {
+            AcDbObjectPointer<AcDbBlockTableRecord> btr(job.btr_id, AcDb::kForRead);
+            if (btr.openStatus() != Acad::eOk) continue;
+            AcDbBlockTableRecordIterator* raw_it = nullptr;
+            if (btr->newIterator(raw_it) != Acad::eOk || raw_it == nullptr) continue;
+            for (; !raw_it->done(); raw_it->step()) {
+                AcDbEntity* raw_ent = nullptr;
+                if (raw_it->getEntity(raw_ent, AcDb::kForRead) != Acad::eOk || raw_ent == nullptr) {
+                    continue;
+                }
+                if (AcDbDimension::cast(raw_ent) != nullptr || AcDbLeader::cast(raw_ent) != nullptr) {
+                    need_dim_styles = true;
+                } else if (AcDbMLeader::cast(raw_ent) != nullptr) {
+                    need_mleader_styles = true;
+                } else if (AcDbTable::cast(raw_ent) != nullptr) {
+                    need_table_styles = true;
+                }
+                raw_ent->close();
+                if (need_dim_styles && need_mleader_styles && need_table_styles) break;
+            }
+            delete raw_it;
+            if (need_dim_styles && need_mleader_styles && need_table_styles) break;
+        }
+    }
+
     // Export v0.2 extended style tables AFTER blocks (arrow/content BlockIds exist)
     // and BEFORE sidecar import & space entities (CSDC v3 remapping & entity style resolution).
-    if (!export_dim_styles(db, doc_guard.doc, tables, err)) {
+    if (need_dim_styles && !export_dim_styles(db, doc_guard.doc, tables, err)) {
         return false;
     }
-    if (!export_mleader_styles(db, doc_guard.doc, tables, err)) {
+    if (need_mleader_styles && !export_mleader_styles(db, doc_guard.doc, tables, err)) {
         return false;
     }
-    if (!export_table_styles(db, doc_guard.doc, tables, err)) {
+    if (need_table_styles && !export_table_styles(db, doc_guard.doc, tables, err)) {
         return false;
     }
 
-    // Restore D2 Host-DB Sidecar (extensions, custom entities, blobs, metadata.properties).
-    std::vector<std::uint8_t> sidecar_bytes;
-    std::string sidecar_err;
-    if (read_sidecar_xrecord(db, sidecar_bytes, sidecar_err) && !sidecar_bytes.empty()) {
+    if (has_sidecar) {
         if (cadf_doc_import_sidecar_bytes(
                 doc_guard.doc, sidecar_bytes.data(), sidecar_bytes.size()) != CADF_OK) {
             err = last_ffi_err("cadf_doc_import_sidecar_bytes");

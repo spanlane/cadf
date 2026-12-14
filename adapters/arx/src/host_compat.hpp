@@ -65,6 +65,13 @@ void arc_dim_set_is_partial(AcDbArcDimension* dim, bool partial);
 AcDb::LineWeight mleader_style_lineweight(const AcDbMLeaderStyle* style);
 void mleader_style_set_lineweight(AcDbMLeaderStyle* style, AcDb::LineWeight lw);
 
+/// `AcDbTableStyle::gridColor` / `setGridColor` portable wrapper:
+/// BricsCAD V24 BRX's legacy `(AcCmColor, int, int)` overload raises a modal
+/// "BRX FUNCTION NOT IMPLEMENTED YET" dialog; Windows BRX uses the cell-style
+/// overload (absent from macOS libbrx24).
+AcCmColor table_style_grid_color(const AcDbTableStyle* style);
+void table_style_set_grid_color(AcDbTableStyle* style, const AcCmColor& color);
+
 /// Returns leader line indexes belonging to `cluster_idx` using the 1-arg `getLeaderLineIndexes`
 /// + `getLeaderIndex` pair portable across ARX 25/27 and BRX 24/25.
 Acad::ErrorStatus mleader_cluster_line_indexes(const AcDbMLeader* ml,

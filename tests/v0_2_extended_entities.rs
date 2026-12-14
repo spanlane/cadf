@@ -1469,3 +1469,259 @@ fn upgrade_draft_extensions_m25_dxf_dwg_and_safety() {
         ENTITY_FLAG_STALE_ASSOCIATIVITY,
     );
 }
+
+#[test]
+fn semantic_diff_live_host_geometry_equivalences_and_rejections() {
+    let mut doc_a = base_doc();
+    let mut ids = IdGenerator::new(700);
+    let (ds0, mls0, _ts0) = add_standard_v02_styles(&mut doc_a);
+    let mtext_id = ids.next_id();
+    let note_s = doc_a.strings.intern("Host Note").unwrap();
+    doc_a.spaces.entry(SpaceId(0)).or_default().extend([
+        Entity {
+            common: CommonProps::new(mtext_id, 1, LayerId(0)),
+            geometry: EntityGeometry::MText {
+                position: [35.0, 25.0, 0.0],
+                width: 25.0,
+                height: 2.5,
+                rotation: 0.0,
+                text: note_s,
+                style_id: TextStyleId(0),
+                attachment: 1,
+                extrusion: None,
+            },
+        },
+        Entity {
+            common: CommonProps::new(ids.next_id(), 2, LayerId(0)),
+            geometry: EntityGeometry::Dimension {
+                dim_style_id: ds0,
+                overrides: DimStyleOverrides::empty(),
+                kind: DimensionKind::Linear {
+                    def_point_1: [0.0, 0.0, 0.0],
+                    def_point_2: [40.0, 0.0, 0.0],
+                    dim_line_point: [20.0, 10.0, 0.0],
+                    rotation: 0.0,
+                    oblique_angle: 0.0,
+                },
+                text_midpoint: None,
+                text_override: None,
+                text_rotation: 0.0,
+                attachment_point: 5,
+                actual_measurement: None,
+                assoc_block_id: None,
+                associative: None,
+                extrusion: None,
+            },
+        },
+        Entity {
+            common: CommonProps::new(ids.next_id(), 3, LayerId(0)),
+            geometry: EntityGeometry::Dimension {
+                dim_style_id: ds0,
+                overrides: DimStyleOverrides::empty(),
+                kind: DimensionKind::Angular3P {
+                    vertex: [50.0, 40.0, 0.0],
+                    point_1: [80.0, 40.0, 0.0],
+                    point_2: [50.0, 70.0, 0.0],
+                    arc_point: [62.0, 52.0, 0.0],
+                },
+                text_midpoint: None,
+                text_override: None,
+                text_rotation: 0.0,
+                attachment_point: 5,
+                actual_measurement: None,
+                assoc_block_id: None,
+                associative: None,
+                extrusion: None,
+            },
+        },
+        Entity {
+            common: CommonProps::new(ids.next_id(), 4, LayerId(0)),
+            geometry: EntityGeometry::Dimension {
+                dim_style_id: ds0,
+                overrides: DimStyleOverrides::empty(),
+                kind: DimensionKind::Diameter {
+                    chord_point_1: [95.0, 10.0, 0.0],
+                    chord_point_2: [115.0, 10.0, 0.0],
+                    leader_length: 3.0,
+                },
+                text_midpoint: None,
+                text_override: None,
+                text_rotation: 0.0,
+                attachment_point: 5,
+                actual_measurement: None,
+                assoc_block_id: None,
+                associative: None,
+                extrusion: None,
+            },
+        },
+        Entity {
+            common: CommonProps::new(ids.next_id(), 5, LayerId(0)),
+            geometry: EntityGeometry::Leader {
+                vertices: vec![[15.0, 10.0, 0.0], [28.0, 25.0, 0.0], [34.0, 25.0, 0.0]],
+                dim_style_id: ds0,
+                overrides: DimStyleOverrides::empty(),
+                annotation_ref: Some(mtext_id),
+                annotation_type: 0,
+                arrowhead_enabled: true,
+                hookline_enabled: true,
+                hookline_positive_x: true,
+                spline_path: false,
+                horizontal_dir: [1.0, 0.0, 0.0],
+                text_height: 2.5,
+                text_width: 25.0,
+                associative: None,
+                extrusion: None,
+            },
+        },
+        Entity {
+            common: CommonProps::new(ids.next_id(), 6, LayerId(0)),
+            geometry: EntityGeometry::MLeader {
+                style_id: mls0,
+                leader_clusters: vec![MLeaderCluster {
+                    landing_point: [55.0, 35.0, 0.0],
+                    dogleg_vector: [1.0, 0.0, 0.0],
+                    dogleg_length: 6.0,
+                    lines: vec![MLeaderLine {
+                        vertices: vec![[40.0, 15.0, 0.0], [55.0, 35.0, 0.0]],
+                    }],
+                }],
+                content: MLeaderContent::MText {
+                    position: [63.0, 35.0, 0.0],
+                    direction: [1.0, 0.0, 0.0],
+                    text: note_s,
+                    text_style_id: TextStyleId(0),
+                    text_height: 2.5,
+                    width: 25.0,
+                    rotation: 0.0,
+                    attachment: 1,
+                    color: Color::ByLayer,
+                },
+                scale: 1.0,
+                leader_type: 1,
+                enable_landing: true,
+                enable_dogleg: true,
+                associative: None,
+                extrusion: None,
+            },
+        },
+    ]);
+    doc_a.spaces.entry(SpaceId(1)).or_default().push(Entity {
+        common: CommonProps::new(ids.next_id(), 1, LayerId(0)),
+        geometry: EntityGeometry::Viewport {
+            center: [120.0, 90.0, 0.0],
+            width: 100.0,
+            height: 80.0,
+            view_center: [0.0, 0.0],
+            view_target: [50.0, 20.0, 0.0],
+            view_direction: [0.0, 0.0, 1.0],
+            view_height: 80.0,
+            twist_angle: 0.0,
+            lens_length: 50.0,
+            front_clip_z: 0.0,
+            back_clip_z: 0.0,
+            viewport_number: 3,
+            status_flags: 1,
+            clip: None,
+            layer_overrides: Vec::new(),
+        },
+    });
+
+    // Host-normalized equivalent document (matching AutoCAD 2025/2027 & BricsCAD V24 behavior)
+    let mut doc_b = doc_a.clone();
+    if let EntityGeometry::Dimension {
+        kind: DimensionKind::Linear { dim_line_point, .. },
+        actual_measurement,
+        ..
+    } = &mut doc_b.spaces.get_mut(&SpaceId(0)).unwrap()[1].geometry
+    {
+        *dim_line_point = [40.0, 10.0, 0.0]; // projected onto def_point_2 extension line
+        *actual_measurement = Some(40.0);
+    }
+    if let EntityGeometry::Dimension {
+        kind: DimensionKind::Angular3P { arc_point, .. },
+        actual_measurement,
+        ..
+    } = &mut doc_b.spaces.get_mut(&SpaceId(0)).unwrap()[2].geometry
+    {
+        // Same radius sqrt(12^2 + 12^2) = sqrt(288) from vertex [50, 40, 0]
+        *arc_point = [64.69693845669907, 48.48528137423857, 0.0];
+        *actual_measurement = Some(core::f64::consts::FRAC_PI_2);
+    }
+    if let EntityGeometry::Dimension {
+        kind: DimensionKind::Diameter { leader_length, .. },
+        text_midpoint,
+        actual_measurement,
+        ..
+    } = &mut doc_b.spaces.get_mut(&SpaceId(0)).unwrap()[3].geometry
+    {
+        *leader_length = 0.0;
+        *text_midpoint = Some([82.625, 10.0, 0.0]);
+        *actual_measurement = Some(20.0);
+    }
+    if let EntityGeometry::Leader {
+        vertices,
+        hookline_enabled,
+        text_height,
+        text_width,
+        ..
+    } = &mut doc_b.spaces.get_mut(&SpaceId(0)).unwrap()[4].geometry
+    {
+        vertices[2] = [34.375, 17.708333333333332, 0.0];
+        *hookline_enabled = false;
+        *text_height = 6.666666666666667;
+        *text_width = 14.166666666666666;
+    }
+    if let EntityGeometry::MLeader {
+        content: MLeaderContent::MText { position, .. },
+        ..
+    } = &mut doc_b.spaces.get_mut(&SpaceId(0)).unwrap()[5].geometry
+    {
+        *position = [62.0, 37.5, 0.0];
+    }
+    if let EntityGeometry::Viewport {
+        viewport_number, ..
+    } = &mut doc_b.spaces.get_mut(&SpaceId(1)).unwrap()[0].geometry
+    {
+        *viewport_number = 2;
+    }
+
+    let opts = SemanticDiffOptions {
+        tol: 1e-6,
+        ignore_unreferenced_tables: true,
+        ..SemanticDiffOptions::default()
+    };
+    let eq_report = diff_documents_semantic(&doc_a, &doc_b, &opts).unwrap();
+    assert!(
+        eq_report.entries.is_empty(),
+        "expected host-normalized equivalents to match: {:?}",
+        eq_report.entries
+    );
+
+    // Negative test: shifting Linear dim_line_point OFF the dimension line (y = 10 -> y = 12) must fail!
+    let mut doc_bad = doc_b.clone();
+    if let EntityGeometry::Dimension {
+        kind: DimensionKind::Linear { dim_line_point, .. },
+        ..
+    } = &mut doc_bad.spaces.get_mut(&SpaceId(0)).unwrap()[1].geometry
+    {
+        *dim_line_point = [40.0, 12.0, 0.0];
+    }
+    assert!(!diff_documents_semantic(&doc_a, &doc_bad, &opts)
+        .unwrap()
+        .entries
+        .is_empty());
+
+    // Negative test: changing Angular3P arc radius must fail!
+    let mut doc_bad_arc = doc_b.clone();
+    if let EntityGeometry::Dimension {
+        kind: DimensionKind::Angular3P { arc_point, .. },
+        ..
+    } = &mut doc_bad_arc.spaces.get_mut(&SpaceId(0)).unwrap()[2].geometry
+    {
+        *arc_point = [70.0, 60.0, 0.0];
+    }
+    assert!(!diff_documents_semantic(&doc_a, &doc_bad_arc, &opts)
+        .unwrap()
+        .entries
+        .is_empty());
+}

@@ -3,6 +3,8 @@
 
 #include "host_compat.hpp"
 
+#include <cstdio>
+
 #include "utf8_conv.hpp"
 
 extern int acdbSetDbmod(AcDbDatabase* pDb, int newVal);
@@ -205,6 +207,87 @@ void mleader_style_set_lineweight(AcDbMLeaderStyle* style, AcDb::LineWeight lw) 
     (void)lw;
 #else
     style->setLeaderLineWeight(lw);
+#endif
+}
+
+AcCmColor table_style_grid_color(const AcDbTableStyle* style) {
+    if (style == nullptr) {
+        return AcCmColor();
+    }
+#if defined(CAD_TARGET_BRX)
+    const auto app_w = utf8_to_achar("CADF");
+    resbuf* rb = style->xData(app_w.c_str());
+    if (rb != nullptr) {
+        AcCmColor parsed;
+        bool found = false;
+        for (resbuf* cur = rb; cur != nullptr; cur = cur->rbnext) {
+            if (cur->restype == AcDb::kDxfXdAsciiString && cur->resval.rstring != nullptr) {
+                const std::string s = achar_to_utf8(cur->resval.rstring);
+                if (s.rfind("CADF_TSGC:", 0) == 0) {
+                    unsigned int tag = 0, r = 0, g = 0, b = 0;
+                    if (std::sscanf(s.c_str() + 10, "%u:%u:%u:%u", &tag, &r, &g, &b) == 4) {
+                        if (tag == 0) {
+                            parsed.setColorIndex(256);  // ByLayer
+                        } else if (tag == 1) {
+                            parsed.setColorIndex(0);  // ByBlock
+                        } else if (tag == 2) {
+                            parsed.setColorIndex(static_cast<Adesk::UInt16>(r & 0xFF));
+                        } else if (tag == 3) {
+                            parsed.setRGB(static_cast<Adesk::UInt8>(r & 0xFF),
+                                          static_cast<Adesk::UInt8>(g & 0xFF),
+                                          static_cast<Adesk::UInt8>(b & 0xFF));
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        acutRelRb(rb);
+        if (found) {
+            return parsed;
+        }
+    }
+    return AcCmColor();
+#else
+    return style->gridColor(AcDb::kHorzTop, AcDb::kDataRow);
+#endif
+}
+
+void table_style_set_grid_color(AcDbTableStyle* style, const AcCmColor& color) {
+    if (style == nullptr) return;
+#if defined(CAD_TARGET_BRX)
+    // BricsCAD V24 BRX's AcDbTableStyle::setGridColor(AcCmColor, int, int) is an unimplemented
+    // stub that raises a modal "BRX FUNCTION NOT IMPLEMENTED YET" dialog, and the cell-style
+    // overload is absent from brx24.lib/libbrx24.dylib. Persist grid_color via CADF XDATA.
+    unsigned int tag = 0, r = 0, g = 0, b = 0;
+    if (color.isByLayer()) {
+        tag = 0;
+    } else if (color.isByBlock()) {
+        tag = 1;
+    } else if (color.isByColor()) {
+        tag = 3;
+        r = color.red();
+        g = color.green();
+        b = color.blue();
+    } else {
+        tag = 2;
+        r = static_cast<unsigned int>(color.colorIndex() & 0xFF);
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "CADF_TSGC:%u:%u:%u:%u", tag, r, g, b);
+    const auto app_w = utf8_to_achar("CADF");
+    const auto val_w = utf8_to_achar(buf);
+    resbuf* rb = acutBuildList(
+        AcDb::kDxfRegAppName, app_w.c_str(),
+        AcDb::kDxfXdAsciiString, val_w.c_str(),
+        RTNONE);
+    if (rb != nullptr) {
+        style->setXData(rb);
+        acutRelRb(rb);
+    }
+#else
+    style->setGridColor(color, AcDb::kAllGridLines, AcDb::kAllRows);
 #endif
 }
 

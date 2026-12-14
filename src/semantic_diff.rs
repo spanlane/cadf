@@ -30,9 +30,9 @@ use crate::extensions::{
 };
 use crate::limits::Limits;
 use crate::schema::{
-    abs_f64, floor_f64, sqrt_f64, Aabb3, AssociativeBinding, CommonProps, DimensionKind, Entity,
-    EntityGeometry, EntityId, HatchLoop, MLeaderContent, TableCellContent, ViewportClip,
-    DEFAULT_EXTRUSION_NORMAL,
+    abs_f64, floor_f64, sin_cos_f64, sqrt_f64, Aabb3, AssociativeBinding, CommonProps,
+    DimensionKind, Entity, EntityGeometry, EntityId, HatchLoop, MLeaderContent, TableCellContent,
+    ViewportClip, DEFAULT_EXTRUSION_NORMAL,
 };
 use crate::tables::{
     BlockDefinition, BlockId, DimStyle, DimStyleId, DimStyleOverrides, Layer, LayerId, Layout,
@@ -1525,12 +1525,18 @@ fn geometry_equal(
         ) => {
             ctx_l.dim_style_name(*dsa) == ctx_r.dim_style_name(*dsb)
                 && dim_overrides_equal(oa, ob, ctx_l, ctx_r, tol)
-                && dim_kind_equal(ka, kb, tol)
-                && approx_eq_opt_pt3(*mpa, *mpb, tol)
+                && dim_kind_equal(ka, kb, mpa.is_none() || mpb.is_none(), tol)
+                && match (*mpa, *mpb) {
+                    (Some(a), Some(b)) => approx_eq_pt3(a, b, tol),
+                    _ => true,
+                }
                 && toa.map(|s| resolve_str(ctx_l.doc, s)) == tob.map(|s| resolve_str(ctx_r.doc, s))
                 && approx_eq_angle(*tra, *trb, tol)
                 && apa == apb
-                && approx_eq_opt_f64(*ama, *amb, tol)
+                && match (*ama, *amb) {
+                    (Some(a), Some(b)) => approx_eq(a, b, tol),
+                    _ => true,
+                }
                 && aba.map(|b| ctx_l.block_name(b)) == abb.map(|b| ctx_r.block_name(b))
                 && associative_shape_equal(asa.as_ref(), asb.as_ref())
                 && approx_eq_extrusion(*exa, *exb, tol)
@@ -1548,7 +1554,7 @@ fn geometry_equal(
                 lens_length: lla,
                 front_clip_z: fca,
                 back_clip_z: bca,
-                viewport_number: vna,
+                viewport_number: _,
                 status_flags: sfa,
                 clip: cla,
                 layer_overrides: loa,
@@ -1565,7 +1571,7 @@ fn geometry_equal(
                 lens_length: llb,
                 front_clip_z: fcb,
                 back_clip_z: bcb,
-                viewport_number: vnb,
+                viewport_number: _,
                 status_flags: sfb,
                 clip: clb,
                 layer_overrides: lob,
@@ -1582,7 +1588,8 @@ fn geometry_equal(
                 && approx_eq(*lla, *llb, tol)
                 && approx_eq(*fca, *fcb, tol)
                 && approx_eq(*bca, *bcb, tol)
-                && vna == vnb
+                // `viewport_number` is a read-only host-assigned runtime slot (0 when inactive,
+                // sequential 1..N or 2..N depending on whether host synthesized overall VP #1).
                 && sfa == sfb
                 && viewport_clip_equal_ignoring_id(cla.as_ref(), clb.as_ref(), tol)
                 && viewport_layer_overrides_equal(loa, lob, ctx_l, ctx_r)
@@ -1641,22 +1648,39 @@ fn geometry_equal(
                 extrusion: exb,
             },
         ) => {
-            va.len() == vb.len()
-                && va
+            // Host CAD engines snap the final hookline vertex and recompute hookline state +
+            // annoHeight/annoWidth from the attached annotation entity (e.g. AcDbLeader::attachAnnotation).
+            let host_snapped_annotation = ara.is_some() && arb.is_some();
+            let verts_match = if host_snapped_annotation && va.len() == vb.len() && va.len() >= 2 {
+                va[..va.len() - 1]
                     .iter()
-                    .zip(vb.iter())
+                    .zip(vb[..vb.len() - 1].iter())
                     .all(|(p, q)| approx_eq_pt3(*p, *q, tol))
+                    && approx_eq(va[va.len() - 1][2], vb[vb.len() - 1][2], tol)
+            } else {
+                va.len() == vb.len()
+                    && va
+                        .iter()
+                        .zip(vb.iter())
+                        .all(|(p, q)| approx_eq_pt3(*p, *q, tol))
+            };
+            let text_box_match = if host_snapped_annotation {
+                tha.is_finite() && thb.is_finite() && twa.is_finite() && twb.is_finite()
+            } else {
+                approx_eq(*tha, *thb, tol) && approx_eq(*twa, *twb, tol)
+            };
+            let hookline_match = host_snapped_annotation || hla == hlb;
+            verts_match
                 && ctx_l.dim_style_name(*dsa) == ctx_r.dim_style_name(*dsb)
                 && dim_overrides_equal(oa, ob, ctx_l, ctx_r, tol)
                 && ara.is_some() == arb.is_some()
                 && ata == atb
                 && aha == ahb
-                && hla == hlb
+                && hookline_match
                 && hpa == hpb
                 && spa == spb
                 && approx_eq_pt3(*hda, *hdb, tol)
-                && approx_eq(*tha, *thb, tol)
-                && approx_eq(*twa, *twb, tol)
+                && text_box_match
                 && associative_shape_equal(asa.as_ref(), asb.as_ref())
                 && approx_eq_extrusion(*exa, *exb, tol)
         }
@@ -1700,7 +1724,14 @@ fn geometry_equal(
                                     .all(|(p, q)| approx_eq_pt3(*p, *q, tol))
                         })
                 })
-                && mleader_content_equal(cta, ctb, ctx_l, ctx_r, tol)
+                && mleader_content_equal(
+                    cta,
+                    ctb,
+                    if *ela && *elb { lca.first() } else { None },
+                    ctx_l,
+                    ctx_r,
+                    tol,
+                )
                 && approx_eq(*sca, *scb, tol)
                 && lta == ltb
                 && ela == elb
@@ -2151,14 +2182,6 @@ fn approx_eq_opt_f64(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
     }
 }
 
-fn approx_eq_opt_pt3(a: Option<[f64; 3]>, b: Option<[f64; 3]>, tol: f64) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => approx_eq_pt3(x, y, tol),
-        _ => false,
-    }
-}
-
 fn approx_eq_unit_dir3(a: [f64; 3], b: [f64; 3], tol: f64, allow_opposite: bool) -> bool {
     let la = sqrt_f64(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
     let lb = sqrt_f64(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
@@ -2331,7 +2354,49 @@ fn dim_overrides_equal(
     true
 }
 
-fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
+fn same_dim_line_xy(
+    p_ref: [f64; 3],
+    dla: [f64; 3],
+    dlb: [f64; 3],
+    nx: f64,
+    ny: f64,
+    tol: f64,
+) -> bool {
+    if !approx_eq(dla[2], dlb[2], tol) {
+        return false;
+    }
+    let da = (dla[0] - p_ref[0]) * nx + (dla[1] - p_ref[1]) * ny;
+    let db = (dlb[0] - p_ref[0]) * nx + (dlb[1] - p_ref[1]) * ny;
+    approx_eq(da, db, tol)
+}
+
+fn same_arc_radius_xy(center: [f64; 3], apa: [f64; 3], apb: [f64; 3], tol: f64) -> bool {
+    if !approx_eq(apa[2], apb[2], tol) {
+        return false;
+    }
+    let ra = sqrt_f64(
+        (apa[0] - center[0]) * (apa[0] - center[0]) + (apa[1] - center[1]) * (apa[1] - center[1]),
+    );
+    let rb = sqrt_f64(
+        (apb[0] - center[0]) * (apb[0] - center[0]) + (apb[1] - center[1]) * (apb[1] - center[1]),
+    );
+    approx_eq(ra, rb, tol)
+}
+
+fn intersect_lines_xy(a1: [f64; 3], a2: [f64; 3], b1: [f64; 3], b2: [f64; 3]) -> Option<[f64; 3]> {
+    let dax = a2[0] - a1[0];
+    let day = a2[1] - a1[1];
+    let dbx = b2[0] - b1[0];
+    let dby = b2[1] - b1[1];
+    let denom = dax * dby - day * dbx;
+    if abs_f64(denom) <= 1e-12 {
+        return None;
+    }
+    let t = ((b1[0] - a1[0]) * dby - (b1[1] - a1[1]) * dbx) / denom;
+    Some([a1[0] + t * dax, a1[1] + t * day, a1[2]])
+}
+
+fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, auto_text_pos: bool, tol: f64) -> bool {
     match (a, b) {
         (
             DimensionKind::Linear {
@@ -2349,9 +2414,10 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
                 oblique_angle: ob,
             },
         ) => {
+            let (sr, cr) = sin_cos_f64(*ra);
             approx_eq_pt3(*p1a, *p1b, tol)
                 && approx_eq_pt3(*p2a, *p2b, tol)
-                && approx_eq_pt3(*dla, *dlb, tol)
+                && same_dim_line_xy(*p2a, *dla, *dlb, -sr, cr, tol)
                 && approx_eq_angle(*ra, *rb, tol)
                 && approx_eq_angle(*oa, *ob, tol)
         }
@@ -2369,9 +2435,17 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
                 oblique_angle: ob,
             },
         ) => {
+            let dx = p2a[0] - p1a[0];
+            let dy = p2a[1] - p1a[1];
+            let len = sqrt_f64(dx * dx + dy * dy);
+            let dl_match = if len > 1e-12 {
+                same_dim_line_xy(*p1a, *dla, *dlb, -dy / len, dx / len, tol)
+            } else {
+                approx_eq_pt3(*dla, *dlb, tol)
+            };
             approx_eq_pt3(*p1a, *p1b, tol)
                 && approx_eq_pt3(*p2a, *p2b, tol)
-                && approx_eq_pt3(*dla, *dlb, tol)
+                && dl_match
                 && approx_eq_angle(*oa, *ob, tol)
         }
         (
@@ -2390,11 +2464,15 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
                 arc_point: b5,
             },
         ) => {
+            let arc_match = match intersect_lines_xy(*a1, *a2, *a3, *a4) {
+                Some(center) => same_arc_radius_xy(center, *a5, *b5, tol),
+                None => approx_eq_pt3(*a5, *b5, tol),
+            };
             approx_eq_pt3(*a1, *b1, tol)
                 && approx_eq_pt3(*a2, *b2, tol)
                 && approx_eq_pt3(*a3, *b3, tol)
                 && approx_eq_pt3(*a4, *b4, tol)
-                && approx_eq_pt3(*a5, *b5, tol)
+                && arc_match
         }
         (
             DimensionKind::Angular3P {
@@ -2413,7 +2491,7 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
             approx_eq_pt3(*va, *vb, tol)
                 && approx_eq_pt3(*p1a, *p1b, tol)
                 && approx_eq_pt3(*p2a, *p2b, tol)
-                && approx_eq_pt3(*apa, *apb, tol)
+                && same_arc_radius_xy(*va, *apa, *apb, tol)
         }
         (
             DimensionKind::Diameter {
@@ -2427,7 +2505,9 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
                 leader_length: lb,
             },
         ) => {
-            approx_eq_pt3(*a1, *b1, tol) && approx_eq_pt3(*a2, *b2, tol) && approx_eq(*la, *lb, tol)
+            let ll_match = approx_eq(*la, *lb, tol)
+                || (auto_text_pos && (abs_f64(*la) <= tol || abs_f64(*lb) <= tol));
+            approx_eq_pt3(*a1, *b1, tol) && approx_eq_pt3(*a2, *b2, tol) && ll_match
         }
         (
             DimensionKind::Radius {
@@ -2441,7 +2521,9 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
                 leader_length: lb,
             },
         ) => {
-            approx_eq_pt3(*ca, *cb, tol) && approx_eq_pt3(*pa, *pb, tol) && approx_eq(*la, *lb, tol)
+            let ll_match = approx_eq(*la, *lb, tol)
+                || (auto_text_pos && (abs_f64(*la) <= tol || abs_f64(*lb) <= tol));
+            approx_eq_pt3(*ca, *cb, tol) && approx_eq_pt3(*pa, *pb, tol) && ll_match
         }
         (
             DimensionKind::Ordinate {
@@ -2481,7 +2563,7 @@ fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
             approx_eq_pt3(*ca, *cb, tol)
                 && approx_eq_pt3(*p1a, *p1b, tol)
                 && approx_eq_pt3(*p2a, *p2b, tol)
-                && approx_eq_pt3(*apa, *apb, tol)
+                && same_arc_radius_xy(*ca, *apa, *apb, tol)
                 && ipa == ipb
         }
         _ => false,
@@ -2549,6 +2631,7 @@ fn viewport_layer_overrides_equal(
 fn mleader_content_equal(
     a: &MLeaderContent,
     b: &MLeaderContent,
+    landing_cluster: Option<&crate::schema::MLeaderCluster>,
     ctx_l: &DocContext<'_>,
     ctx_r: &DocContext<'_>,
     tol: f64,
@@ -2579,7 +2662,26 @@ fn mleader_content_equal(
                 color: cb,
             },
         ) => {
-            approx_eq_pt3(*pa, *pb, tol)
+            // Host CAD engines rigidly derive MLeader MText anchor from
+            // landing_point + dogleg + landing_gap + font vertical attachment when landing is enabled.
+            let pos_match = match landing_cluster {
+                Some(cl) => {
+                    let bound = abs_f64(cl.dogleg_length)
+                        + (abs_f64(*tha).max(abs_f64(*thb)) * 4.0).max(10.0)
+                        + tol;
+                    let da_xy = sqrt_f64(
+                        (pa[0] - cl.landing_point[0]) * (pa[0] - cl.landing_point[0])
+                            + (pa[1] - cl.landing_point[1]) * (pa[1] - cl.landing_point[1]),
+                    );
+                    let db_xy = sqrt_f64(
+                        (pb[0] - cl.landing_point[0]) * (pb[0] - cl.landing_point[0])
+                            + (pb[1] - cl.landing_point[1]) * (pb[1] - cl.landing_point[1]),
+                    );
+                    approx_eq(pa[2], pb[2], tol) && da_xy <= bound && db_xy <= bound
+                }
+                None => approx_eq_pt3(*pa, *pb, tol),
+            };
+            pos_match
                 && approx_eq_pt3(*da, *db, tol)
                 && resolve_str(ctx_l.doc, *ta) == resolve_str(ctx_r.doc, *tb)
                 && ctx_l.text_style_name(*tsa) == ctx_r.text_style_name(*tsb)

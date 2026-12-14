@@ -204,7 +204,7 @@ bool clear_btr_entities(AcDbBlockTableRecord* btr, bool preserve_viewports) {
         if (ent.openStatus() == Acad::eOk) {
             if (preserve_viewports) {
                 if (auto* vp = AcDbViewport::cast(ent.object());
-                    vp != nullptr && vp->number() == 1) {
+                    vp != nullptr && vp->number() == 1 && !read_entity_id(vp).has_value()) {
                     preserved_existing = true;
                     continue;
                 }
@@ -1100,7 +1100,7 @@ void apply_table_style_fields(AcDbTableStyle* rec,
     if (info.title_text_height > 0.0) rec->setTextHeight(info.title_text_height, AcDb::kTitleRow);
     if (info.header_text_height > 0.0) rec->setTextHeight(info.header_text_height, AcDb::kHeaderRow);
     if (info.data_text_height > 0.0) rec->setTextHeight(info.data_text_height, AcDb::kDataRow);
-    rec->setGridColor(to_accm_color(info.grid_color), AcDb::kAllGridLines, AcDb::kAllRows);
+    table_style_set_grid_color(rec, to_accm_color(info.grid_color));
     rec->setColor(to_accm_color(info.text_color), AcDb::kAllRows);
     if (info.has_fill_color) {
         rec->setBackgroundColorNone(false, AcDb::kAllRows);
@@ -1154,12 +1154,17 @@ bool upsert_table_styles(AcDbDatabase* db,
         }
 
         auto* rec = new AcDbTableStyle();
-        apply_table_style_fields(rec, info, tables);
         if (rec->postTableStyleToDb(db, name_w.c_str(), rec_id) != Acad::eOk) {
             delete rec;
             continue;
         }
         rec->close();
+        {
+            AcDbObjectPointer<AcDbTableStyle> posted(rec_id, AcDb::kForWrite);
+            if (posted.openStatus() == Acad::eOk) {
+                apply_table_style_fields(posted.object(), info, tables);
+            }
+        }
         tables.table_styles[info.id] = rec_id;
     }
     return true;
@@ -1184,6 +1189,7 @@ struct PendingLeaderPostLink {
 
 struct PendingDimOvrPostLink {
     AcDbObjectId dim_oid;
+    AcDbObjectId dim_style_oid;
     CadfDimStyleOverrides overrides{};
     std::string ovr_post_fix;
 };
@@ -1658,11 +1664,14 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
                     dim->setDimBlockId(bit->second);
                 }
             }
-            if (out_dim_ovr != nullptr && d.overrides != nullptr && d.overrides[idx].mask != 0) {
-                out_dim_ovr->overrides = d.overrides[idx];
-                if ((d.overrides[idx].mask & CADF_DIM_OVR_POST_FIX) != 0) {
-                    out_dim_ovr->ovr_post_fix =
-                        std::string(sv_from_cadf(d.overrides[idx].post_fix));
+            if (out_dim_ovr != nullptr) {
+                out_dim_ovr->dim_style_oid = ds_oid;
+                if (d.overrides != nullptr && d.overrides[idx].mask != 0) {
+                    out_dim_ovr->overrides = d.overrides[idx];
+                    if ((d.overrides[idx].mask & CADF_DIM_OVR_POST_FIX) != 0) {
+                        out_dim_ovr->ovr_post_fix =
+                            std::string(sv_from_cadf(d.overrides[idx].post_fix));
+                    }
                 }
             }
             return dim;
@@ -1777,7 +1786,7 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
                 ds_oid = it->second;
             }
             if (!ds_oid.isNull()) {
-                ldr->setDimstyleData(ds_oid);
+                ldr->setDimensionStyle(AcDbHardPointerId(ds_oid));
             }
             if (l.arrowhead_enabled[idx]) {
                 ldr->enableArrowHead();
@@ -1903,9 +1912,22 @@ AcDbEntity* create_entity_from_batch(const CadfReadBatchView& batch,
                             }
                             const auto& p0 = m.line_vertices[lv0];
                             ml->addFirstVertex(line_num, AcGePoint3d(p0[0], p0[1], p0[2]));
-                            for (std::uint32_t vi = lv0 + 1; vi < lv1; ++vi) {
-                                const auto& pv = m.line_vertices[vi];
-                                ml->addLastVertex(line_num, AcGePoint3d(pv[0], pv[1], pv[2]));
+                            if (lv1 - lv0 >= 2) {
+                                for (std::uint32_t vi = lv0 + 1; vi + 1 < lv1; ++vi) {
+                                    const auto& pv = m.line_vertices[vi];
+                                    ml->addLastVertex(
+                                        line_num, AcGePoint3d(pv[0], pv[1], pv[2]));
+                                }
+                                const auto& plast = m.line_vertices[lv1 - 1];
+                                int nv_now = 0;
+                                if (ml->numVertices(line_num, nv_now) == Acad::eOk &&
+                                    nv_now >= static_cast<int>(lv1 - lv0)) {
+                                    ml->setLastVertex(
+                                        line_num, AcGePoint3d(plast[0], plast[1], plast[2]));
+                                } else {
+                                    ml->addLastVertex(
+                                        line_num, AcGePoint3d(plast[0], plast[1], plast[2]));
+                                }
                             }
                         }
                     }
@@ -2138,7 +2160,7 @@ bool import_space_entities(const CadfDoc* doc,
                        (ldr_link.has_annotation_ref || ldr_link.overrides.mask != 0)) {
                 ldr_link.leader_oid = ent_id;
                 pending_leaders.push_back(std::move(ldr_link));
-            } else if (kind == CADF_ENTITY_KIND_DIMENSION && dim_ovr.overrides.mask != 0) {
+            } else if (kind == CADF_ENTITY_KIND_DIMENSION) {
                 dim_ovr.dim_oid = ent_id;
                 pending_dim_ovrs.push_back(std::move(dim_ovr));
             }
@@ -2149,17 +2171,25 @@ bool import_space_entities(const CadfDoc* doc,
     for (auto& dlink : pending_dim_ovrs) {
         AcDbObjectPointer<AcDbDimension> dim(dlink.dim_oid, AcDb::kForWrite);
         if (dim.openStatus() != Acad::eOk) continue;
-        AcDbDimStyleTableRecord* ovr_rec = nullptr;
-        if (dim->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
-            if ((dlink.overrides.mask & CADF_DIM_OVR_POST_FIX) != 0) {
-                dlink.overrides.post_fix = CadfStrView{
-                    dlink.ovr_post_fix.empty()
-                        ? nullptr
-                        : reinterpret_cast<const std::uint8_t*>(dlink.ovr_post_fix.data()),
-                    dlink.ovr_post_fix.size()};
+        // Reset any constructor-injected host $DIMSTYLE XDATA overrides (e.g. BricsCAD ISO-25)
+        // cleanly back to the dimension's target DimStyle before applying CADF overrides.
+        if (!dlink.dim_style_oid.isNull()) {
+            dim->setDimensionStyle(dlink.dim_style_oid);
+            dim->setDimstyleData(dlink.dim_style_oid);
+        }
+        if (dlink.overrides.mask != 0) {
+            AcDbDimStyleTableRecord* ovr_rec = new AcDbDimStyleTableRecord();
+            if (dim->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
+                if ((dlink.overrides.mask & CADF_DIM_OVR_POST_FIX) != 0) {
+                    dlink.overrides.post_fix = CadfStrView{
+                        dlink.ovr_post_fix.empty()
+                            ? nullptr
+                            : reinterpret_cast<const std::uint8_t*>(dlink.ovr_post_fix.data()),
+                        dlink.ovr_post_fix.size()};
+                }
+                apply_dim_style_overrides_to_rec(ovr_rec, dlink.overrides, tables);
+                dim->setDimstyleData(ovr_rec);
             }
-            apply_dim_style_overrides_to_rec(ovr_rec, dlink.overrides, tables);
-            dim->setDimstyleData(ovr_rec);
             delete ovr_rec;
         }
     }
@@ -2168,7 +2198,7 @@ bool import_space_entities(const CadfDoc* doc,
         AcDbObjectPointer<AcDbLeader> ldr(llink.leader_oid, AcDb::kForWrite);
         if (ldr.openStatus() != Acad::eOk) continue;
         if (llink.overrides.mask != 0) {
-            AcDbDimStyleTableRecord* ovr_rec = nullptr;
+            AcDbDimStyleTableRecord* ovr_rec = new AcDbDimStyleTableRecord();
             if (ldr->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
                 if ((llink.overrides.mask & CADF_DIM_OVR_POST_FIX) != 0) {
                     llink.overrides.post_fix = CadfStrView{
@@ -2179,8 +2209,8 @@ bool import_space_entities(const CadfDoc* doc,
                 }
                 apply_dim_style_overrides_to_rec(ovr_rec, llink.overrides, tables);
                 ldr->setDimstyleData(ovr_rec);
-                delete ovr_rec;
             }
+            delete ovr_rec;
         }
         if (llink.has_annotation_ref) {
             if (auto ait = imported_eids.find(llink.annotation_ref);
