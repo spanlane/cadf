@@ -79,6 +79,7 @@ pub mod schema;
 pub(crate) mod semantic_diff;
 pub mod spatial;
 pub mod tables;
+pub mod upgrade;
 pub mod writer;
 
 use core::fmt;
@@ -118,14 +119,18 @@ pub use document::{
 };
 pub use error::{Error, Result};
 pub use extensions::{
-    compute_hard_reachable_refs, compute_hard_reachable_refs_by_space, decode_extensions_chunk,
-    detect_stale_bindings, encode_extensions_chunk, purge_unreferenced_tables,
-    purge_unreferenced_tables_by_space, reconcile_extensions_on_save, verify_referential_integrity,
-    BindingKind, CustomEntityEnvelope, ExtensionRecord, ExtensionStore, IntegrityIssue,
-    OnDeletePolicy, OnTargetModifyPolicy, PurgeReport, ReachableRefs, ReconcileOptions,
-    ReconcileReport, RefKind, RefStrength, TransformPolicy, TypedRef,
-    CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED, CUSTOM_ENTITY_FLAG_INVALIDATED, EXTENSIONS_MAGIC,
-    EXTENSIONS_VERSION, EXTENSION_FLAG_STALE_BINDING, IDENTITY_TRANSFORM,
+    canonical_custom_entity_fingerprint, compute_hard_reachable_refs,
+    compute_hard_reachable_refs_by_space, compute_hard_reachable_refs_by_space_with_extended,
+    compute_hard_reachable_refs_with_extended, decode_extensions_chunk, detect_stale_bindings,
+    encode_extensions_chunk, purge_unreferenced_tables, purge_unreferenced_tables_by_space,
+    purge_unreferenced_tables_by_space_with_extended, purge_unreferenced_tables_with_extended,
+    reconcile_extensions_on_save, verify_referential_integrity,
+    verify_referential_integrity_with_extended, BindingKind, CustomEntityEnvelope, ExtensionRecord,
+    ExtensionStore, IntegrityIssue, OnDeletePolicy, OnTargetModifyPolicy, PurgeReport,
+    ReachableRefs, ReconcileOptions, ReconcileReport, RefKind, RefStrength, TransformPolicy,
+    TypedRef, CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED, CUSTOM_ENTITY_FLAG_INVALIDATED,
+    CUSTOM_ENTITY_FLAG_UNBOUNDED, EXTENSIONS_MAGIC, EXTENSIONS_VERSION,
+    EXTENSION_FLAG_STALE_BINDING, IDENTITY_TRANSFORM,
 };
 pub use hash::{verify_xxh3_64, xxh3_64};
 pub use indexed::IndexedReader;
@@ -159,7 +164,7 @@ pub use spatial::{
     PartitionedSpace, PartitionedSpaceWithCustom, RTreeLeafEntry, SpatialTier, SpatialTile,
     SpatialTileHeader, DEFAULT_MAX_TILE_ENTITIES, DEFAULT_OVERSIZED_MULTIPLIER,
     DEFAULT_TARGET_TILE_ENTITIES, RTREE_BRANCHING_FACTOR, RTREE_MAGIC, SPATIAL_SCHEMA_VERSION,
-    SPATIAL_TILE_MAGIC,
+    SPATIAL_TILE_MAGIC, TILE_FLAG_HAS_UNBOUNDED,
 };
 pub use tables::{
     BlockDefinition, BlockId, Color, CoreTables, DimStyle, DimStyleId, DimStyleOverrideValues,
@@ -177,6 +182,10 @@ pub use tables::{
     DIM_OVR_TEXT_VERTICAL_POS, DIM_OVR_TICK_SIZE, DIM_OVR_VALID_MASK, DIM_OVR_ZERO_SUPPRESSION,
     EXTENDED_TABLES_MAGIC, EXTENDED_TABLES_VERSION, METADATA_MAGIC, STRINGS_MAGIC, TABLES_MAGIC,
     TABLE_CHUNK_VERSION,
+};
+pub use upgrade::{
+    upgrade_draft_extensions_to_v02, UpgradeV02Report, EXT_DRAFT_DIMENSION, EXT_DRAFT_UNBOUNDED,
+    EXT_DRAFT_VIEWPORT,
 };
 pub use writer::{ChunkInput, SnapshotWriteOptions, SnapshotWriter, WriteStats};
 

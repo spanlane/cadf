@@ -584,7 +584,7 @@ pub(crate) fn save_document_impl(
     } else {
         0u64
     };
-    let effective_version = active_sb.version.max(doc.required_format_version()).max(
+    let effective_version = active_sb.version.max(built.required_format_version).max(
         options
             .snapshot_options
             .min_format_version
@@ -663,7 +663,7 @@ fn write_initial_compact(
     chunk_hashes: &BTreeMap<u64, u64>,
 ) -> Result<AppendWriteStats> {
     let generation = options.snapshot_options.generation.max(1);
-    let effective_version = doc.required_format_version().max(
+    let effective_version = built.required_format_version.max(
         options
             .snapshot_options
             .min_format_version
@@ -748,7 +748,7 @@ fn compact_existing_file(
         None => options.snapshot_options.generation.max(1),
     };
 
-    let effective_version = doc.required_format_version().max(
+    let effective_version = built.required_format_version.max(
         options
             .snapshot_options
             .min_format_version

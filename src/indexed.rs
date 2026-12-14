@@ -11,19 +11,21 @@ use alloc::vec::Vec;
 
 use crate::container::{ChunkKind, ChunkSource, ContainerReader};
 use crate::document::{
-    decode_tagged_payload, local_tile_slot_from_chunk_id, space_id_from_oversized_tile_chunk_id,
-    space_id_from_spatial_index_chunk_id, ChunkProvenance, BLOB_CHUNK_PREFIX, BLOB_MAGIC,
-    CHUNK_LOW60_MASK, DISPOSABLE_CHUNK_PREFIX, DISPOSABLE_MAGIC,
+    decode_tagged_payload, is_blob_chunk_id, local_tile_slot_from_chunk_id,
+    space_id_from_oversized_tile_chunk_id, space_id_from_spatial_index_chunk_id, ChunkProvenance,
+    BLOB_CHUNK_PREFIX, BLOB_MAGIC, CHUNK_LOW60_MASK, DISPOSABLE_CHUNK_PREFIX, DISPOSABLE_MAGIC,
 };
 use crate::error::{Error, Result};
-use crate::extensions::{decode_extensions_chunk, CustomEntityEnvelope, ExtensionStore};
+use crate::extensions::{
+    decode_extensions_chunk, CustomEntityEnvelope, ExtensionStore, CUSTOM_ENTITY_FLAG_UNBOUNDED,
+};
 use crate::hash::xxh3_64;
 use crate::limits::{try_vec_with_capacity, Limits, WorkBudget};
-use crate::schema::{Aabb3, Entity};
+use crate::schema::{decode_proxy_geometry, Aabb3, Entity};
 use crate::spatial::{
     merge_visible_tiles, CombinedSpatialTile, PackedRTree, SpatialTier, SpatialTile,
 };
-use crate::tables::{CoreTables, LayerId, Metadata, SpaceId, StringPool};
+use crate::tables::{CoreTables, ExtendedTables, LayerId, Metadata, SpaceId, StringPool};
 
 /// High-level lazy/partial reader over a `.cadf` container.
 ///
@@ -40,6 +42,7 @@ pub struct IndexedReader<S: ChunkSource> {
     strings: StringPool,
     metadata: Metadata,
     tables: CoreTables,
+    extended_tables: ExtendedTables,
     extensions: ExtensionStore,
     rtrees: BTreeMap<SpaceId, PackedRTree>,
     oversized_tiles: BTreeMap<SpaceId, u64>,
@@ -66,6 +69,7 @@ impl<S: ChunkSource> IndexedReader<S> {
         let mut strings = StringPool::new();
         let mut metadata = Metadata::default();
         let mut tables = CoreTables::default();
+        let mut extended_tables = ExtendedTables::default();
         let mut extensions = ExtensionStore::default();
         let mut rtrees: BTreeMap<SpaceId, PackedRTree> = BTreeMap::new();
         let mut oversized_tiles: BTreeMap<SpaceId, u64> = BTreeMap::new();
@@ -76,6 +80,7 @@ impl<S: ChunkSource> IndexedReader<S> {
         let mut saw_strings = false;
         let mut saw_metadata = false;
         let mut saw_tables = false;
+        let mut saw_extended_tables = false;
         let mut saw_extensions = false;
 
         for entry in &chunks {
@@ -142,6 +147,11 @@ impl<S: ChunkSource> IndexedReader<S> {
                     saw_extensions = true;
                 }
                 ChunkKind::ExtendedTables => {
+                    if saw_extended_tables {
+                        return Err(Error::InvalidData(
+                            "duplicate ExtendedTables chunk in container",
+                        ));
+                    }
                     let payload = container.read_decoded_chunk(entry.chunk_id)?;
                     source_provenance.insert(
                         entry.chunk_id,
@@ -150,11 +160,9 @@ impl<S: ChunkSource> IndexedReader<S> {
                             uncompressed_hash: xxh3_64(&payload),
                         },
                     );
-                    let _ = crate::tables::ExtendedTables::decode(
-                        &payload,
-                        &active_limits,
-                        &mut decode_budget,
-                    )?;
+                    extended_tables =
+                        ExtendedTables::decode(&payload, &active_limits, &mut decode_budget)?;
+                    saw_extended_tables = true;
                 }
                 ChunkKind::SpatialIndex => {
                     let space_id = space_id_from_spatial_index_chunk_id(entry.chunk_id).ok_or(
@@ -198,6 +206,7 @@ impl<S: ChunkSource> IndexedReader<S> {
             strings,
             metadata,
             tables,
+            extended_tables,
             extensions,
             rtrees,
             oversized_tiles,
@@ -224,6 +233,12 @@ impl<S: ChunkSource> IndexedReader<S> {
     #[must_use]
     pub const fn tables(&self) -> &CoreTables {
         &self.tables
+    }
+
+    /// Returns the decoded v0.2 [`ExtendedTables`] (empty for v0.1 containers).
+    #[must_use]
+    pub const fn extended_tables(&self) -> &ExtendedTables {
+        &self.extended_tables
     }
 
     /// Returns the decoded [`ExtensionStore`].
@@ -360,6 +375,9 @@ impl<S: ChunkSource> IndexedReader<S> {
     /// space's Tier 0 (`Oversized`) tile chunk ID if no Tier 1 leaf encloses `env`.
     #[must_use]
     fn custom_entity_owner_chunk_id(&self, env: &CustomEntityEnvelope) -> Option<u64> {
+        if (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0 {
+            return self.oversized_tiles.get(&env.space_id).copied();
+        }
         if let Some(rtree) = self.rtrees.get(&env.space_id) {
             let mut best: Option<(f64, u64)> = None;
             for leaf in rtree.leaves() {
@@ -399,7 +417,9 @@ impl<S: ChunkSource> IndexedReader<S> {
             .iter()
             .filter(|env| {
                 env.space_id == tile.header.space_id
-                    && aabb_encloses(&tile.header.aabb, &env.aabb)
+                    && (((env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0
+                        && tile.header.tier == SpatialTier::Oversized)
+                        || aabb_encloses(&tile.header.aabb, &env.aabb))
                     && self.custom_entity_owner_chunk_id(env) == Some(chunk_id)
             })
             .cloned()
@@ -443,7 +463,10 @@ impl<S: ChunkSource> IndexedReader<S> {
             .custom_entities
             .iter()
             .filter(|env| {
-                env.space_id == space_id && env.aabb.intersects(bbox) && layer_visible(env.layer_id)
+                env.space_id == space_id
+                    && layer_visible(env.layer_id)
+                    && ((env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0
+                        || env.aabb.intersects(bbox))
             })
             .collect();
         matches.sort_unstable_by_key(|env| (env.draw_order, env.entity_id));
@@ -503,12 +526,96 @@ impl<S: ChunkSource> IndexedReader<S> {
             if !layer_visible(entity.common.layer_id) {
                 continue;
             }
-            let entity_aabb = entity.aabb_with_context(&self.tables, &self.strings)?;
-            if entity_aabb.intersects(bbox) {
+            if entity.intersects_aabb_with_context(bbox, &self.tables, &self.strings)? {
                 filtered.push(entity);
             }
         }
         Ok(filtered)
+    }
+
+    /// Computes zero-tile-I/O finite extents over the Tier 1 [`PackedRTree`] leaves for `space_id`.
+    #[must_use]
+    pub fn finite_rtree_extents(&self, space_id: SpaceId) -> Option<Aabb3> {
+        let rtree = self.rtrees.get(&space_id)?;
+        let mut acc: Option<Aabb3> = None;
+        for leaf in rtree.leaves() {
+            acc = Some(match acc {
+                Some(cur) => cur.union(&leaf.aabb),
+                None => leaf.aabb,
+            });
+        }
+        acc
+    }
+
+    /// Computes full finite world extents for `space_id` matching [`crate::Document::finite_drawing_extents`].
+    ///
+    /// Unions Tier 1 [`PackedRTree`] leaf bounds (zero tile I/O) with finite entities in the
+    /// space's Tier 0 tile (loading Tier 0 only when present) and finite custom entity envelopes
+    /// in `space_id`, strictly excluding unbounded `Ray`, `XLine`, and `CUSTOM_ENTITY_FLAG_UNBOUNDED` items.
+    pub fn finite_space_extents(&mut self, space_id: SpaceId) -> Result<Option<Aabb3>> {
+        let mut acc = self.finite_rtree_extents(space_id);
+        if let Some(oversized_cid) = self.oversized_tiles.get(&space_id).copied() {
+            let tile = self.load_tile(oversized_cid)?;
+            for entity in &tile.entities {
+                if entity.is_unbounded() {
+                    continue;
+                }
+                let b = entity.aabb_with_context(&self.tables, &self.strings)?;
+                acc = Some(match acc {
+                    Some(cur) => cur.union(&b),
+                    None => b,
+                });
+            }
+        }
+        for env in &self.extensions.custom_entities {
+            if env.space_id != space_id || (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0 {
+                continue;
+            }
+            env.aabb.validate()?;
+            acc = Some(match acc {
+                Some(cur) => cur.union(&env.aabb),
+                None => env.aabb,
+            });
+        }
+        Ok(acc)
+    }
+
+    /// Lazily reads, verifies, decompresses, and unwraps an authoritative `Blob` chunk directly by
+    /// its canonical `chunk_id` (as stored in [`CustomEntityEnvelope::proxy_geometry_ref`]),
+    /// returning `(blob_id, raw_bytes)`.
+    pub fn load_blob_by_chunk_id(&mut self, chunk_id: u64) -> Result<(u64, Vec<u8>)> {
+        if !is_blob_chunk_id(chunk_id) {
+            return Err(Error::InvalidData(
+                "chunk_id does not carry BLOB_CHUNK_PREFIX",
+            ));
+        }
+        let entry = self
+            .container
+            .chunk_entry(chunk_id)
+            .cloned()
+            .ok_or(Error::ChunkNotFound(chunk_id))?;
+        if entry.kind != ChunkKind::Blob {
+            return Err(Error::InvalidData("requested chunk_id is not a Blob chunk"));
+        }
+        let payload = self.container.read_decoded_chunk(chunk_id)?;
+        let (blob_id, raw) =
+            decode_tagged_payload(chunk_id, BLOB_CHUNK_PREFIX, &BLOB_MAGIC, &payload)?;
+        self.source_provenance.insert(
+            chunk_id,
+            ChunkProvenance {
+                entry,
+                uncompressed_hash: xxh3_64(&payload),
+            },
+        );
+        Ok((blob_id, raw))
+    }
+
+    /// Lazily loads a `CBLB` proxy geometry blob by `chunk_id` and decodes its inner `CTIL`
+    /// entity payload via [`decode_proxy_geometry`].
+    pub fn read_proxy_geometry(&mut self, chunk_id: u64) -> Result<Vec<Entity>> {
+        let (_blob_id, raw) = self.load_blob_by_chunk_id(chunk_id)?;
+        let limits = *self.container.limits();
+        decode_proxy_geometry(&raw, &limits, &mut self.decode_budget)
     }
 
     /// Lazily reads, verifies, decompresses, and unwraps a single authoritative blob payload by

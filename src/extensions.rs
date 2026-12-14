@@ -17,12 +17,22 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::container::ExtensionDecl;
+use crate::document::blob_id_from_chunk_id;
 use crate::error::{Error, Result};
+use crate::hash::xxh3_64;
 use crate::limits::{try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget};
-use crate::schema::{canonical_geometry_fingerprint, Aabb3, Entity, EntityGeometry, EntityId};
-use crate::tables::{
-    validate_finite_f64, BlockId, CoreTables, LayerId, LinetypeId, SpaceId, TextStyleId,
+use crate::math::{validate_rigid_2d_matrix, RIGID_2D_EPS};
+use crate::schema::{
+    canonical_geometry_fingerprint, Aabb3, Entity, EntityGeometry, EntityId, MLeaderContent,
+    TableCellContent, ViewportClip,
 };
+use crate::tables::{
+    validate_finite_f64, BlockId, CoreTables, DimStyleId, DimStyleOverrides, ExtendedTables,
+    LayerId, LinetypeId, MLeaderStyleId, SpaceId, TableStyleId, TextStyleId, DIM_OVR_ARROW_BLOCK_1,
+    DIM_OVR_ARROW_BLOCK_2, DIM_OVR_DIM_LINETYPE_ID, DIM_OVR_EXT1_LINETYPE_ID,
+    DIM_OVR_EXT2_LINETYPE_ID, DIM_OVR_TEXT_STYLE_ID,
+};
+use crate::FormatVersion;
 
 /// Four-byte magic prefix for an encoded CADF extensions chunk.
 pub const EXTENSIONS_MAGIC: [u8; 4] = *b"CEXT";
@@ -37,6 +47,10 @@ pub const CUSTOM_ENTITY_FLAG_FOREIGN_TRANSFORMED: u16 = 0x0001;
 /// Flag on [`CustomEntityEnvelope::flags`] indicating the envelope's policy was
 /// [`TransformPolicy::InvalidateOnTransform`] and a foreign transform invalidated its cached state.
 pub const CUSTOM_ENTITY_FLAG_INVALIDATED: u16 = 0x0002;
+
+/// Flag on [`CustomEntityEnvelope::flags`] (v0.2) indicating an unbounded custom entity routed
+/// unconditionally to Tier 0 (`SpatialTier::Oversized`).
+pub const CUSTOM_ENTITY_FLAG_UNBOUNDED: u16 = 0x0004;
 
 /// Flag on [`ExtensionRecord::flags`] indicating a bound core entity's canonical geometry
 /// changed while preserving `payload_bytes` and the original `target_fingerprint`.
@@ -79,12 +93,16 @@ pub enum RefKind {
     Linetype,
     /// Reference to a [`crate::tables::TextStyle`] (`4`).
     TextStyle,
-    /// Reference to a dimension style (`5`, reserved for v0.2).
+    /// Reference to a dimension style (`5`, v0.2).
     DimStyle,
     /// Reference to a core or custom [`EntityId`] (`6`).
     Entity,
     /// Reference to a binary large object chunk / hash identifier (`7`).
     BlobHash,
+    /// Reference to a table style (`8`, v0.2).
+    TableStyle,
+    /// Reference to a multi-leader style (`9`, v0.2).
+    MLeaderStyle,
     /// Forward-compatible unknown reference kind tag.
     Unknown(u8),
 }
@@ -101,6 +119,8 @@ impl RefKind {
             Self::DimStyle => 5,
             Self::Entity => 6,
             Self::BlobHash => 7,
+            Self::TableStyle => 8,
+            Self::MLeaderStyle => 9,
             Self::Unknown(v) => v,
         }
     }
@@ -116,6 +136,8 @@ impl RefKind {
             5 => Self::DimStyle,
             6 => Self::Entity,
             7 => Self::BlobHash,
+            8 => Self::TableStyle,
+            9 => Self::MLeaderStyle,
             other => Self::Unknown(other),
         }
     }
@@ -159,6 +181,18 @@ pub struct TypedRef {
     pub strength: RefStrength,
     /// Numeric identifier of the referenced target.
     pub target_id: u64,
+}
+
+impl TypedRef {
+    /// Constructs a [`RefStrength::Hard`] [`TypedRef`].
+    #[must_use]
+    pub const fn hard(kind: RefKind, target_id: u64) -> Self {
+        Self {
+            kind,
+            strength: RefStrength::Hard,
+            target_id,
+        }
+    }
 }
 
 /// Transform policy governing how foreign editors may transform a [`CustomEntityEnvelope`].
@@ -237,6 +271,9 @@ impl CustomEntityEnvelope {
         let _ = EntityId::new(self.entity_id.0)?;
         self.aabb.validate()?;
         validate_finite_matrix4(self.envelope_transform, "custom_entity.envelope_transform")?;
+        if self.transform_policy == TransformPolicy::Rigid2D {
+            validate_rigid_2d_matrix(self.envelope_transform, RIGID_2D_EPS)?;
+        }
         if self.refs.len() > MAX_REFS_PER_ITEM {
             return Err(Error::BudgetExceeded {
                 resource: "custom_entity_refs",
@@ -279,6 +316,9 @@ impl CustomEntityEnvelope {
             return Err(Error::InvalidData(
                 "cannot transform CustomEntityEnvelope with TransformPolicy::Immutable",
             ));
+        }
+        if self.transform_policy == TransformPolicy::Rigid2D {
+            validate_rigid_2d_matrix(matrix, RIGID_2D_EPS)?;
         }
 
         let next_transform = mat4_mul_finite(matrix, self.envelope_transform)?;
@@ -988,6 +1028,12 @@ pub(crate) fn reconcile_extensions_on_save_iter<'a>(
                 live_fingerprints.insert(entity.common.entity_id, fp);
             }
         }
+        for env in &store.custom_entities {
+            if needed_ids.contains(&env.entity_id) {
+                let fp = canonical_custom_entity_fingerprint(env);
+                live_fingerprints.insert(env.entity_id, fp);
+            }
+        }
     }
 
     enum RecordAction {
@@ -1118,6 +1164,11 @@ pub(crate) fn reconcile_extensions_on_save_iter<'a>(
     let mut surviving_blobs = BTreeSet::new();
 
     for env in &store.custom_entities {
+        if let Some(proxy_cid) = env.proxy_geometry_ref {
+            if let Some(blob_id) = blob_id_from_chunk_id(proxy_cid) {
+                surviving_blobs.insert(blob_id);
+            }
+        }
         for r in &env.refs {
             if r.kind == RefKind::BlobHash {
                 surviving_blobs.insert(r.target_id);
@@ -1170,13 +1221,41 @@ pub(crate) fn reconcile_extensions_on_save_iter<'a>(
     Ok(report)
 }
 
+/// Computes a deterministic `xxHash3-64` canonical fingerprint for a [`CustomEntityEnvelope`].
+///
+/// Used alongside [`canonical_geometry_fingerprint`] so associative bindings targeting custom
+/// entities detect payload, transform, or spatial mutations reliably.
+#[must_use]
+pub fn canonical_custom_entity_fingerprint(env: &CustomEntityEnvelope) -> u64 {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&env.extension_id.to_le_bytes());
+    buf.extend_from_slice(&env.space_id.0.to_le_bytes());
+    for v in env.aabb.min {
+        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    for v in env.aabb.max {
+        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    for v in env.envelope_transform {
+        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    buf.push(env.transform_policy.to_u8());
+    buf.extend_from_slice(&env.flags.to_le_bytes());
+    buf.extend_from_slice(&(env.payload_bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&env.payload_bytes);
+    xxh3_64(&buf)
+}
+
 /// Detects all extension records whose stored `target_fingerprint` no longer matches
-/// the current [`canonical_geometry_fingerprint`] of its bound live core entity.
+/// the current canonical fingerprint of its bound live core or custom entity.
 #[must_use]
 pub fn detect_stale_bindings(core_entities: &[Entity], store: &ExtensionStore) -> Vec<u64> {
     let mut live_fps: BTreeMap<EntityId, u64> = BTreeMap::new();
     for e in core_entities {
         live_fps.insert(e.common.entity_id, canonical_geometry_fingerprint(e));
+    }
+    for env in &store.custom_entities {
+        live_fps.insert(env.entity_id, canonical_custom_entity_fingerprint(env));
     }
 
     let mut stale = Vec::new();
@@ -1219,9 +1298,13 @@ pub struct ReachableRefs {
     pub text_styles: BTreeSet<TextStyleId>,
     /// Reachable dimension style IDs (`RefKind::DimStyle`).
     pub dim_styles: BTreeSet<u64>,
+    /// Reachable multi-leader style IDs (`RefKind::MLeaderStyle`).
+    pub mleader_styles: BTreeSet<MLeaderStyleId>,
+    /// Reachable table style IDs (`RefKind::TableStyle`).
+    pub table_styles: BTreeSet<TableStyleId>,
     /// Reachable core and custom [`EntityId`] entries.
     pub entities: BTreeSet<EntityId>,
-    /// Reachable blob IDs (`RefKind::BlobHash`).
+    /// Reachable blob IDs (`RefKind::BlobHash` and `proxy_geometry_ref`).
     pub blobs: BTreeSet<u64>,
 }
 
@@ -1232,6 +1315,8 @@ enum ReachNode {
     Linetype(LinetypeId),
     TextStyle(TextStyleId),
     DimStyle(u64),
+    MLeaderStyle(MLeaderStyleId),
+    TableStyle(TableStyleId),
     Entity(EntityId),
     Blob(u64),
 }
@@ -1272,7 +1357,179 @@ fn push_hard_typed_ref(worklist: &mut Vec<ReachNode>, r: TypedRef) {
         RefKind::BlobHash => {
             worklist.push(ReachNode::Blob(r.target_id));
         }
+        RefKind::TableStyle => {
+            if let Ok(id) = u32::try_from(r.target_id) {
+                worklist.push(ReachNode::TableStyle(TableStyleId(id)));
+            }
+        }
+        RefKind::MLeaderStyle => {
+            if let Ok(id) = u32::try_from(r.target_id) {
+                worklist.push(ReachNode::MLeaderStyle(MLeaderStyleId(id)));
+            }
+        }
         RefKind::Unknown(_) => {}
+    }
+}
+
+fn push_dim_override_hard_refs(worklist: &mut Vec<ReachNode>, overrides: &DimStyleOverrides) {
+    let Some(v) = overrides.values.as_deref() else {
+        return;
+    };
+    let m = overrides.mask;
+    if (m & DIM_OVR_TEXT_STYLE_ID) != 0 {
+        worklist.push(ReachNode::TextStyle(v.text_style_id));
+    }
+    if (m & DIM_OVR_ARROW_BLOCK_1) != 0 {
+        if let Some(bid) = v.arrow_block_1 {
+            worklist.push(ReachNode::Block(bid));
+        }
+    }
+    if (m & DIM_OVR_ARROW_BLOCK_2) != 0 {
+        if let Some(bid) = v.arrow_block_2 {
+            worklist.push(ReachNode::Block(bid));
+        }
+    }
+    if (m & DIM_OVR_DIM_LINETYPE_ID) != 0 {
+        if let Some(lt) = v.dim_linetype_id {
+            worklist.push(ReachNode::Linetype(lt));
+        }
+    }
+    if (m & DIM_OVR_EXT1_LINETYPE_ID) != 0 {
+        if let Some(lt) = v.ext1_linetype_id {
+            worklist.push(ReachNode::Linetype(lt));
+        }
+    }
+    if (m & DIM_OVR_EXT2_LINETYPE_ID) != 0 {
+        if let Some(lt) = v.ext2_linetype_id {
+            worklist.push(ReachNode::Linetype(lt));
+        }
+    }
+}
+
+fn push_entity_hard_refs(worklist: &mut Vec<ReachNode>, core: &Entity) {
+    worklist.push(ReachNode::Layer(core.common.layer_id));
+    if let Some(ltid) = core.common.linetype_id {
+        worklist.push(ReachNode::Linetype(ltid));
+    }
+    match &core.geometry {
+        EntityGeometry::Text { style_id, .. } | EntityGeometry::MText { style_id, .. } => {
+            worklist.push(ReachNode::TextStyle(*style_id));
+        }
+        EntityGeometry::BlockInsert { block_id, .. } => {
+            worklist.push(ReachNode::Block(*block_id));
+        }
+        EntityGeometry::Dimension {
+            dim_style_id,
+            overrides,
+            assoc_block_id,
+            ..
+        } => {
+            worklist.push(ReachNode::DimStyle(u64::from(dim_style_id.0)));
+            push_dim_override_hard_refs(worklist, overrides);
+            if let Some(bid) = assoc_block_id {
+                worklist.push(ReachNode::Block(*bid));
+            }
+        }
+        EntityGeometry::Viewport {
+            clip,
+            layer_overrides,
+            ..
+        } => {
+            if let Some(ViewportClip::EntityRef(eid)) = clip {
+                worklist.push(ReachNode::Entity(*eid));
+            }
+            for ovr in layer_overrides {
+                worklist.push(ReachNode::Layer(ovr.layer_id));
+                if let Some(ltid) = ovr.linetype_id {
+                    worklist.push(ReachNode::Linetype(ltid));
+                }
+            }
+        }
+        EntityGeometry::Leader {
+            dim_style_id,
+            overrides,
+            annotation_ref,
+            ..
+        } => {
+            worklist.push(ReachNode::DimStyle(u64::from(dim_style_id.0)));
+            push_dim_override_hard_refs(worklist, overrides);
+            if let Some(eid) = annotation_ref {
+                worklist.push(ReachNode::Entity(*eid));
+            }
+        }
+        EntityGeometry::MLeader {
+            style_id, content, ..
+        } => {
+            worklist.push(ReachNode::MLeaderStyle(*style_id));
+            match content {
+                MLeaderContent::None => {}
+                MLeaderContent::MText { text_style_id, .. } => {
+                    worklist.push(ReachNode::TextStyle(*text_style_id));
+                }
+                MLeaderContent::Block { block_id, .. } => {
+                    worklist.push(ReachNode::Block(*block_id));
+                }
+            }
+        }
+        EntityGeometry::Table {
+            style_id, cells, ..
+        } => {
+            worklist.push(ReachNode::TableStyle(*style_id));
+            for cell in cells {
+                if let Some(ts) = cell.text_style_id {
+                    worklist.push(ReachNode::TextStyle(ts));
+                }
+                if let TableCellContent::Block { block_id, .. } = &cell.content {
+                    worklist.push(ReachNode::Block(*block_id));
+                }
+            }
+        }
+        EntityGeometry::LwPolyline { .. }
+        | EntityGeometry::Hatch { .. }
+        | EntityGeometry::Point(_)
+        | EntityGeometry::Line { .. }
+        | EntityGeometry::Circle { .. }
+        | EntityGeometry::Arc { .. }
+        | EntityGeometry::Ellipse { .. }
+        | EntityGeometry::Polyline3d { .. }
+        | EntityGeometry::Spline { .. }
+        | EntityGeometry::Ray { .. }
+        | EntityGeometry::XLine { .. } => {}
+    }
+}
+
+fn push_dim_style_hard_refs(worklist: &mut Vec<ReachNode>, ds: &crate::tables::DimStyle) {
+    worklist.push(ReachNode::TextStyle(ds.text_style_id));
+    if let Some(lt) = ds.dim_linetype_id {
+        worklist.push(ReachNode::Linetype(lt));
+    }
+    if let Some(lt) = ds.ext1_linetype_id {
+        worklist.push(ReachNode::Linetype(lt));
+    }
+    if let Some(lt) = ds.ext2_linetype_id {
+        worklist.push(ReachNode::Linetype(lt));
+    }
+    if let Some(bid) = ds.arrow_block_1 {
+        worklist.push(ReachNode::Block(bid));
+    }
+    if let Some(bid) = ds.arrow_block_2 {
+        worklist.push(ReachNode::Block(bid));
+    }
+    if let Some(bid) = ds.leader_arrow_block {
+        worklist.push(ReachNode::Block(bid));
+    }
+}
+
+fn push_mleader_style_hard_refs(worklist: &mut Vec<ReachNode>, ms: &crate::tables::MLeaderStyle) {
+    worklist.push(ReachNode::TextStyle(ms.text_style_id));
+    if let Some(bid) = ms.arrow_block_id {
+        worklist.push(ReachNode::Block(bid));
+    }
+    if let Some(bid) = ms.content_block_id {
+        worklist.push(ReachNode::Block(bid));
+    }
+    if let Some(lt) = ms.leader_linetype_id {
+        worklist.push(ReachNode::Linetype(lt));
     }
 }
 
@@ -1287,6 +1544,23 @@ pub fn compute_hard_reachable_refs(
     core_entities: &[Entity],
     extensions: &ExtensionStore,
 ) -> ReachableRefs {
+    compute_hard_reachable_refs_with_extended(
+        tables,
+        &ExtendedTables::default(),
+        core_entities,
+        extensions,
+    )
+}
+
+/// Extended v0.2 variant of [`compute_hard_reachable_refs`] that also traverses [`ExtendedTables`]
+/// (`DimStyle`, `MLeaderStyle`, `TableStyle`) and their transitive dependencies.
+#[must_use]
+pub fn compute_hard_reachable_refs_with_extended(
+    tables: &CoreTables,
+    extended_tables: &ExtendedTables,
+    core_entities: &[Entity],
+    extensions: &ExtensionStore,
+) -> ReachableRefs {
     let mut layer_linetype: BTreeMap<LayerId, LinetypeId> = BTreeMap::new();
     for layer in &tables.layers {
         layer_linetype.insert(layer.id, layer.linetype_id);
@@ -1298,6 +1572,22 @@ pub fn compute_hard_reachable_refs(
         block_space.insert(block.id, block.space_id);
         block_spaces.insert(block.space_id);
     }
+
+    let dim_style_map: BTreeMap<DimStyleId, &crate::tables::DimStyle> = extended_tables
+        .dim_styles
+        .iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let mleader_style_map: BTreeMap<MLeaderStyleId, &crate::tables::MLeaderStyle> = extended_tables
+        .mleader_styles
+        .iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let table_style_map: BTreeMap<TableStyleId, &crate::tables::TableStyle> = extended_tables
+        .table_styles
+        .iter()
+        .map(|s| (s.id, s))
+        .collect();
 
     let mut core_entity_map: BTreeMap<EntityId, &Entity> = BTreeMap::new();
     for entity in core_entities {
@@ -1331,19 +1621,14 @@ pub fn compute_hard_reachable_refs(
 
     let mut worklist: Vec<ReachNode> = Vec::new();
 
-    // Seed roots: all live core entities.
     for entity in core_entities {
         worklist.push(ReachNode::Entity(entity.common.entity_id));
     }
-
-    // Seed roots: all custom entities not scoped exclusively to a block definition space.
     for env in &extensions.custom_entities {
         if !block_spaces.contains(&env.space_id) {
             worklist.push(ReachNode::Entity(env.entity_id));
         }
     }
-
-    // Seed roots: all Hard refs of all live extension records.
     for rec in &extensions.records {
         for &r in &rec.refs {
             push_hard_typed_ref(&mut worklist, r);
@@ -1379,7 +1664,27 @@ pub fn compute_hard_reachable_refs(
                 reachable.text_styles.insert(tsid);
             }
             ReachNode::DimStyle(dsid) => {
-                reachable.dim_styles.insert(dsid);
+                if reachable.dim_styles.insert(dsid) {
+                    if let Ok(raw) = u32::try_from(dsid) {
+                        if let Some(ds) = dim_style_map.get(&DimStyleId(raw)) {
+                            push_dim_style_hard_refs(&mut worklist, ds);
+                        }
+                    }
+                }
+            }
+            ReachNode::MLeaderStyle(msid) => {
+                if reachable.mleader_styles.insert(msid) {
+                    if let Some(ms) = mleader_style_map.get(&msid) {
+                        push_mleader_style_hard_refs(&mut worklist, ms);
+                    }
+                }
+            }
+            ReachNode::TableStyle(tsid) => {
+                if reachable.table_styles.insert(tsid) {
+                    if let Some(ts) = table_style_map.get(&tsid) {
+                        worklist.push(ReachNode::TextStyle(ts.text_style_id));
+                    }
+                }
             }
             ReachNode::Blob(blob_id) => {
                 reachable.blobs.insert(blob_id);
@@ -1389,23 +1694,15 @@ pub fn compute_hard_reachable_refs(
                     continue;
                 }
                 if let Some(core) = core_entity_map.get(&eid) {
-                    worklist.push(ReachNode::Layer(core.common.layer_id));
-                    if let Some(ltid) = core.common.linetype_id {
-                        worklist.push(ReachNode::Linetype(ltid));
-                    }
-                    match &core.geometry {
-                        EntityGeometry::Text { style_id, .. }
-                        | EntityGeometry::MText { style_id, .. } => {
-                            worklist.push(ReachNode::TextStyle(*style_id));
-                        }
-                        EntityGeometry::BlockInsert { block_id, .. } => {
-                            worklist.push(ReachNode::Block(*block_id));
-                        }
-                        _ => {}
-                    }
+                    push_entity_hard_refs(&mut worklist, core);
                 }
                 if let Some(env) = custom_entity_map.get(&eid) {
                     worklist.push(ReachNode::Layer(env.layer_id));
+                    if let Some(proxy_cid) = env.proxy_geometry_ref {
+                        if let Some(blob_id) = blob_id_from_chunk_id(proxy_cid) {
+                            worklist.push(ReachNode::Blob(blob_id));
+                        }
+                    }
                     for &r in &env.refs {
                         push_hard_typed_ref(&mut worklist, r);
                     }
@@ -1437,19 +1734,21 @@ pub struct PurgeReport {
     pub purged_linetypes: Vec<LinetypeId>,
     /// Text styles purged because no core entity or hard extension reference reached them.
     pub purged_text_styles: Vec<TextStyleId>,
+    /// Dimension styles purged because no entity or hard extension reference reached them.
+    pub purged_dim_styles: Vec<DimStyleId>,
+    /// Multi-leader styles purged because no entity or hard extension reference reached them.
+    pub purged_mleader_styles: Vec<MLeaderStyleId>,
+    /// Table styles purged because no entity or hard extension reference reached them.
+    pub purged_table_styles: Vec<TableStyleId>,
     /// Full reachability closure computed during the purge pass (including reachable `blobs`).
     pub reachable: ReachableRefs,
 }
 
-/// Purges unreferenced `Layer`, `BlockDefinition`, `Linetype`, and `TextStyle` entries from `tables`
-/// while retaining every table entry reachable from any live core entity OR any `Hard` ref
-/// in an unknown extension.
-pub fn purge_unreferenced_tables(
+fn apply_purge_tables(
     tables: &mut CoreTables,
-    core_entities: &[Entity],
-    extensions: &ExtensionStore,
+    extended_tables: &mut ExtendedTables,
+    reachable: ReachableRefs,
 ) -> PurgeReport {
-    let reachable = compute_hard_reachable_refs(tables, core_entities, extensions);
     let mut report = PurgeReport {
         reachable,
         ..PurgeReport::default()
@@ -1491,7 +1790,63 @@ pub fn purge_unreferenced_tables(
         }
     });
 
+    extended_tables.dim_styles.retain(|ds| {
+        if report.reachable.dim_styles.contains(&u64::from(ds.id.0)) {
+            true
+        } else {
+            report.purged_dim_styles.push(ds.id);
+            false
+        }
+    });
+
+    extended_tables.mleader_styles.retain(|ms| {
+        if report.reachable.mleader_styles.contains(&ms.id) {
+            true
+        } else {
+            report.purged_mleader_styles.push(ms.id);
+            false
+        }
+    });
+
+    extended_tables.table_styles.retain(|ts| {
+        if report.reachable.table_styles.contains(&ts.id) {
+            true
+        } else {
+            report.purged_table_styles.push(ts.id);
+            false
+        }
+    });
+
     report
+}
+
+/// Purges unreferenced `Layer`, `BlockDefinition`, `Linetype`, and `TextStyle` entries from `tables`
+/// while retaining every table entry reachable from any live core entity OR any `Hard` ref
+/// in an unknown extension.
+pub fn purge_unreferenced_tables(
+    tables: &mut CoreTables,
+    core_entities: &[Entity],
+    extensions: &ExtensionStore,
+) -> PurgeReport {
+    let mut empty_ext = ExtendedTables::default();
+    purge_unreferenced_tables_with_extended(tables, &mut empty_ext, core_entities, extensions)
+}
+
+/// Extended v0.2 variant of [`purge_unreferenced_tables`] that also purges unreferenced
+/// `DimStyle`, `MLeaderStyle`, and `TableStyle` entries in `extended_tables`.
+pub fn purge_unreferenced_tables_with_extended(
+    tables: &mut CoreTables,
+    extended_tables: &mut ExtendedTables,
+    core_entities: &[Entity],
+    extensions: &ExtensionStore,
+) -> PurgeReport {
+    let reachable = compute_hard_reachable_refs_with_extended(
+        tables,
+        extended_tables,
+        core_entities,
+        extensions,
+    );
+    apply_purge_tables(tables, extended_tables, reachable)
 }
 
 /// Computes space-aware hard reachability where core entities inside a [`crate::tables::BlockDefinition`]
@@ -1500,6 +1855,22 @@ pub fn purge_unreferenced_tables(
 #[must_use]
 pub fn compute_hard_reachable_refs_by_space(
     tables: &CoreTables,
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extensions: &ExtensionStore,
+) -> ReachableRefs {
+    compute_hard_reachable_refs_by_space_with_extended(
+        tables,
+        &ExtendedTables::default(),
+        spaces,
+        extensions,
+    )
+}
+
+/// Extended v0.2 space-aware reachability including [`ExtendedTables`].
+#[must_use]
+pub fn compute_hard_reachable_refs_by_space_with_extended(
+    tables: &CoreTables,
+    extended_tables: &ExtendedTables,
     spaces: &BTreeMap<SpaceId, Vec<Entity>>,
     extensions: &ExtensionStore,
 ) -> ReachableRefs {
@@ -1514,6 +1885,22 @@ pub fn compute_hard_reachable_refs_by_space(
         block_space.insert(block.id, block.space_id);
         block_spaces.insert(block.space_id);
     }
+
+    let dim_style_map: BTreeMap<DimStyleId, &crate::tables::DimStyle> = extended_tables
+        .dim_styles
+        .iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let mleader_style_map: BTreeMap<MLeaderStyleId, &crate::tables::MLeaderStyle> = extended_tables
+        .mleader_styles
+        .iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let table_style_map: BTreeMap<TableStyleId, &crate::tables::TableStyle> = extended_tables
+        .table_styles
+        .iter()
+        .map(|s| (s.id, s))
+        .collect();
 
     let mut core_entity_map: BTreeMap<EntityId, &Entity> = BTreeMap::new();
     let mut core_entities_by_space: BTreeMap<SpaceId, Vec<EntityId>> = BTreeMap::new();
@@ -1552,7 +1939,6 @@ pub fn compute_hard_reachable_refs_by_space(
 
     let mut worklist: Vec<ReachNode> = Vec::new();
 
-    // Seed roots ONLY from non-block spaces (ModelSpace / PaperSpace layouts).
     for (&sid, entities) in spaces {
         if !block_spaces.contains(&sid) {
             for entity in entities {
@@ -1560,15 +1946,11 @@ pub fn compute_hard_reachable_refs_by_space(
             }
         }
     }
-
-    // Seed roots: all custom entities not scoped exclusively to a block definition space.
     for env in &extensions.custom_entities {
         if !block_spaces.contains(&env.space_id) {
             worklist.push(ReachNode::Entity(env.entity_id));
         }
     }
-
-    // Seed roots: all Hard refs of all live extension records.
     for rec in &extensions.records {
         for &r in &rec.refs {
             push_hard_typed_ref(&mut worklist, r);
@@ -1609,7 +1991,27 @@ pub fn compute_hard_reachable_refs_by_space(
                 reachable.text_styles.insert(tsid);
             }
             ReachNode::DimStyle(dsid) => {
-                reachable.dim_styles.insert(dsid);
+                if reachable.dim_styles.insert(dsid) {
+                    if let Ok(raw) = u32::try_from(dsid) {
+                        if let Some(ds) = dim_style_map.get(&DimStyleId(raw)) {
+                            push_dim_style_hard_refs(&mut worklist, ds);
+                        }
+                    }
+                }
+            }
+            ReachNode::MLeaderStyle(msid) => {
+                if reachable.mleader_styles.insert(msid) {
+                    if let Some(ms) = mleader_style_map.get(&msid) {
+                        push_mleader_style_hard_refs(&mut worklist, ms);
+                    }
+                }
+            }
+            ReachNode::TableStyle(tsid) => {
+                if reachable.table_styles.insert(tsid) {
+                    if let Some(ts) = table_style_map.get(&tsid) {
+                        worklist.push(ReachNode::TextStyle(ts.text_style_id));
+                    }
+                }
             }
             ReachNode::Blob(blob_id) => {
                 reachable.blobs.insert(blob_id);
@@ -1619,23 +2021,15 @@ pub fn compute_hard_reachable_refs_by_space(
                     continue;
                 }
                 if let Some(core) = core_entity_map.get(&eid) {
-                    worklist.push(ReachNode::Layer(core.common.layer_id));
-                    if let Some(ltid) = core.common.linetype_id {
-                        worklist.push(ReachNode::Linetype(ltid));
-                    }
-                    match &core.geometry {
-                        EntityGeometry::Text { style_id, .. }
-                        | EntityGeometry::MText { style_id, .. } => {
-                            worklist.push(ReachNode::TextStyle(*style_id));
-                        }
-                        EntityGeometry::BlockInsert { block_id, .. } => {
-                            worklist.push(ReachNode::Block(*block_id));
-                        }
-                        _ => {}
-                    }
+                    push_entity_hard_refs(&mut worklist, core);
                 }
                 if let Some(env) = custom_entity_map.get(&eid) {
                     worklist.push(ReachNode::Layer(env.layer_id));
+                    if let Some(proxy_cid) = env.proxy_geometry_ref {
+                        if let Some(blob_id) = blob_id_from_chunk_id(proxy_cid) {
+                            worklist.push(ReachNode::Blob(blob_id));
+                        }
+                    }
                     for &r in &env.refs {
                         push_hard_typed_ref(&mut worklist, r);
                     }
@@ -1663,49 +2057,24 @@ pub fn purge_unreferenced_tables_by_space(
     spaces: &BTreeMap<SpaceId, Vec<Entity>>,
     extensions: &ExtensionStore,
 ) -> PurgeReport {
-    let reachable = compute_hard_reachable_refs_by_space(tables, spaces, extensions);
-    let mut report = PurgeReport {
-        reachable,
-        ..PurgeReport::default()
-    };
+    let mut empty_ext = ExtendedTables::default();
+    purge_unreferenced_tables_by_space_with_extended(tables, &mut empty_ext, spaces, extensions)
+}
 
-    tables.layers.retain(|layer| {
-        if report.reachable.layers.contains(&layer.id) {
-            true
-        } else {
-            report.purged_layers.push(layer.id);
-            false
-        }
-    });
-
-    tables.blocks.retain(|block| {
-        if report.reachable.blocks.contains(&block.id) {
-            true
-        } else {
-            report.purged_blocks.push(block.id);
-            false
-        }
-    });
-
-    tables.linetypes.retain(|lt| {
-        if report.reachable.linetypes.contains(&lt.id) {
-            true
-        } else {
-            report.purged_linetypes.push(lt.id);
-            false
-        }
-    });
-
-    tables.text_styles.retain(|ts| {
-        if report.reachable.text_styles.contains(&ts.id) {
-            true
-        } else {
-            report.purged_text_styles.push(ts.id);
-            false
-        }
-    });
-
-    report
+/// Extended v0.2 space-aware `PURGE` covering both [`CoreTables`] and [`ExtendedTables`].
+pub fn purge_unreferenced_tables_by_space_with_extended(
+    tables: &mut CoreTables,
+    extended_tables: &mut ExtendedTables,
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extensions: &ExtensionStore,
+) -> PurgeReport {
+    let reachable = compute_hard_reachable_refs_by_space_with_extended(
+        tables,
+        extended_tables,
+        spaces,
+        extensions,
+    );
+    apply_purge_tables(tables, extended_tables, reachable)
 }
 
 /// Referential integrity violation reported by [`verify_referential_integrity`].
@@ -1798,6 +2167,43 @@ pub enum IntegrityIssue {
         /// Dangling typed reference.
         typed_ref: TypedRef,
     },
+    /// A v0.2 `Dimension` or `Leader` entity references a missing [`DimStyleId`].
+    CoreEntityMissingDimStyle {
+        /// Core entity identifier.
+        entity_id: EntityId,
+        /// Missing dimension style identifier.
+        dim_style_id: DimStyleId,
+    },
+    /// A v0.2 `MLeader` entity references a missing [`MLeaderStyleId`].
+    CoreEntityMissingMLeaderStyle {
+        /// Core entity identifier.
+        entity_id: EntityId,
+        /// Missing multi-leader style identifier.
+        style_id: MLeaderStyleId,
+    },
+    /// A v0.2 `Table` entity references a missing [`TableStyleId`].
+    CoreEntityMissingTableStyle {
+        /// Core entity identifier.
+        entity_id: EntityId,
+        /// Missing table style identifier.
+        style_id: TableStyleId,
+    },
+    /// A v0.2 `Viewport` (`ViewportClip::EntityRef`) or `Leader` (`annotation_ref`) points to a missing entity.
+    CoreEntityMissingEntityRef {
+        /// Core entity identifier.
+        entity_id: EntityId,
+        /// Missing referenced entity identifier.
+        target_id: EntityId,
+    },
+    /// An [`ExtendedTables`] style entry references a missing core table entry.
+    ExtendedStyleMissingCoreRef {
+        /// Human-readable style table name (`"DimStyle"`, `"MLeaderStyle"`, `"TableStyle"`).
+        style_kind: &'static str,
+        /// Numeric style identifier.
+        style_id: u32,
+        /// Missing core reference kind and target ID.
+        typed_ref: TypedRef,
+    },
 }
 
 /// Verifies O(E) referential integrity across core tables, core entities, custom entity envelopes,
@@ -1809,14 +2215,43 @@ pub fn verify_referential_integrity(
     extensions: &ExtensionStore,
     live_blobs: &BTreeSet<u64>,
 ) -> Vec<IntegrityIssue> {
+    verify_referential_integrity_with_extended(
+        tables,
+        &ExtendedTables::default(),
+        core_entities,
+        extensions,
+        live_blobs,
+        FormatVersion::V0_1,
+    )
+}
+
+/// Extended v0.2 variant of [`verify_referential_integrity`] covering [`ExtendedTables`],
+/// v0.2 entity references, and version-aware `RefKind::DimStyle` enforcement.
+#[must_use]
+pub fn verify_referential_integrity_with_extended(
+    tables: &CoreTables,
+    extended_tables: &ExtendedTables,
+    core_entities: &[Entity],
+    extensions: &ExtensionStore,
+    live_blobs: &BTreeSet<u64>,
+    format_version: FormatVersion,
+) -> Vec<IntegrityIssue> {
     let layer_ids: BTreeSet<LayerId> = tables.layers.iter().map(|l| l.id).collect();
     let linetype_ids: BTreeSet<LinetypeId> = tables.linetypes.iter().map(|lt| lt.id).collect();
     let text_style_ids: BTreeSet<TextStyleId> = tables.text_styles.iter().map(|ts| ts.id).collect();
     let block_ids: BTreeSet<BlockId> = tables.blocks.iter().map(|b| b.id).collect();
+    let dim_style_ids: BTreeSet<DimStyleId> =
+        extended_tables.dim_styles.iter().map(|s| s.id).collect();
+    let mleader_style_ids: BTreeSet<MLeaderStyleId> = extended_tables
+        .mleader_styles
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    let table_style_ids: BTreeSet<TableStyleId> =
+        extended_tables.table_styles.iter().map(|s| s.id).collect();
 
     let mut live_entity_ids: BTreeSet<EntityId> =
         core_entities.iter().map(|e| e.common.entity_id).collect();
-    let core_entity_ids = live_entity_ids.clone();
     for env in &extensions.custom_entities {
         live_entity_ids.insert(env.entity_id);
     }
@@ -1835,7 +2270,131 @@ pub fn verify_referential_integrity(
         }
     }
 
-    // 2. Core entity referential integrity
+    // 1b. Extended tables internal integrity
+    for ds in &extended_tables.dim_styles {
+        if !text_style_ids.contains(&ds.text_style_id) {
+            issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                style_kind: "DimStyle",
+                style_id: ds.id.0,
+                typed_ref: TypedRef::hard(RefKind::TextStyle, u64::from(ds.text_style_id.0)),
+            });
+        }
+        for lt in [ds.dim_linetype_id, ds.ext1_linetype_id, ds.ext2_linetype_id]
+            .into_iter()
+            .flatten()
+        {
+            if !linetype_ids.contains(&lt) {
+                issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                    style_kind: "DimStyle",
+                    style_id: ds.id.0,
+                    typed_ref: TypedRef::hard(RefKind::Linetype, u64::from(lt.0)),
+                });
+            }
+        }
+        for bid in [ds.arrow_block_1, ds.arrow_block_2, ds.leader_arrow_block]
+            .into_iter()
+            .flatten()
+        {
+            if !block_ids.contains(&bid) {
+                issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                    style_kind: "DimStyle",
+                    style_id: ds.id.0,
+                    typed_ref: TypedRef::hard(RefKind::BlockDef, u64::from(bid.0)),
+                });
+            }
+        }
+    }
+    for ms in &extended_tables.mleader_styles {
+        if !text_style_ids.contains(&ms.text_style_id) {
+            issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                style_kind: "MLeaderStyle",
+                style_id: ms.id.0,
+                typed_ref: TypedRef::hard(RefKind::TextStyle, u64::from(ms.text_style_id.0)),
+            });
+        }
+        for bid in [ms.arrow_block_id, ms.content_block_id]
+            .into_iter()
+            .flatten()
+        {
+            if !block_ids.contains(&bid) {
+                issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                    style_kind: "MLeaderStyle",
+                    style_id: ms.id.0,
+                    typed_ref: TypedRef::hard(RefKind::BlockDef, u64::from(bid.0)),
+                });
+            }
+        }
+        if let Some(lt) = ms.leader_linetype_id {
+            if !linetype_ids.contains(&lt) {
+                issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                    style_kind: "MLeaderStyle",
+                    style_id: ms.id.0,
+                    typed_ref: TypedRef::hard(RefKind::Linetype, u64::from(lt.0)),
+                });
+            }
+        }
+    }
+    for ts in &extended_tables.table_styles {
+        if !text_style_ids.contains(&ts.text_style_id) {
+            issues.push(IntegrityIssue::ExtendedStyleMissingCoreRef {
+                style_kind: "TableStyle",
+                style_id: ts.id.0,
+                typed_ref: TypedRef::hard(RefKind::TextStyle, u64::from(ts.text_style_id.0)),
+            });
+        }
+    }
+
+    let check_dim_overrides =
+        |eid: EntityId, overrides: &DimStyleOverrides, issues: &mut Vec<IntegrityIssue>| {
+            let Some(v) = overrides.values.as_deref() else {
+                return;
+            };
+            let m = overrides.mask;
+            if (m & DIM_OVR_TEXT_STYLE_ID) != 0 && !text_style_ids.contains(&v.text_style_id) {
+                issues.push(IntegrityIssue::CoreEntityMissingTextStyle {
+                    entity_id: eid,
+                    style_id: v.text_style_id,
+                });
+            }
+            if (m & DIM_OVR_ARROW_BLOCK_1) != 0 {
+                if let Some(bid) = v.arrow_block_1 {
+                    if !block_ids.contains(&bid) {
+                        issues.push(IntegrityIssue::CoreEntityMissingBlock {
+                            entity_id: eid,
+                            block_id: bid,
+                        });
+                    }
+                }
+            }
+            if (m & DIM_OVR_ARROW_BLOCK_2) != 0 {
+                if let Some(bid) = v.arrow_block_2 {
+                    if !block_ids.contains(&bid) {
+                        issues.push(IntegrityIssue::CoreEntityMissingBlock {
+                            entity_id: eid,
+                            block_id: bid,
+                        });
+                    }
+                }
+            }
+            for (bit, lt_opt) in [
+                (DIM_OVR_DIM_LINETYPE_ID, v.dim_linetype_id),
+                (DIM_OVR_EXT1_LINETYPE_ID, v.ext1_linetype_id),
+                (DIM_OVR_EXT2_LINETYPE_ID, v.ext2_linetype_id),
+            ] {
+                if (m & bit) != 0 {
+                    if let Some(lt) = lt_opt {
+                        if !linetype_ids.contains(&lt) {
+                            issues.push(IntegrityIssue::CoreEntityMissingLinetype {
+                                entity_id: eid,
+                                linetype_id: lt,
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+    // 2. Core + v0.2 entity referential integrity
     for entity in core_entities {
         let eid = entity.common.entity_id;
         if !layer_ids.contains(&entity.common.layer_id) {
@@ -1867,6 +2426,137 @@ pub fn verify_referential_integrity(
                     block_id: *block_id,
                 });
             }
+            EntityGeometry::Dimension {
+                dim_style_id,
+                overrides,
+                assoc_block_id,
+                ..
+            } => {
+                if !dim_style_ids.contains(dim_style_id) {
+                    issues.push(IntegrityIssue::CoreEntityMissingDimStyle {
+                        entity_id: eid,
+                        dim_style_id: *dim_style_id,
+                    });
+                }
+                check_dim_overrides(eid, overrides, &mut issues);
+                if let Some(bid) = assoc_block_id {
+                    if !block_ids.contains(bid) {
+                        issues.push(IntegrityIssue::CoreEntityMissingBlock {
+                            entity_id: eid,
+                            block_id: *bid,
+                        });
+                    }
+                }
+            }
+            EntityGeometry::Viewport {
+                clip,
+                layer_overrides,
+                ..
+            } => {
+                if let Some(ViewportClip::EntityRef(target_id)) = clip {
+                    if !live_entity_ids.contains(target_id) {
+                        issues.push(IntegrityIssue::CoreEntityMissingEntityRef {
+                            entity_id: eid,
+                            target_id: *target_id,
+                        });
+                    }
+                }
+                for ovr in layer_overrides {
+                    if !layer_ids.contains(&ovr.layer_id) {
+                        issues.push(IntegrityIssue::CoreEntityMissingLayer {
+                            entity_id: eid,
+                            layer_id: ovr.layer_id,
+                        });
+                    }
+                    if let Some(lt) = ovr.linetype_id {
+                        if !linetype_ids.contains(&lt) {
+                            issues.push(IntegrityIssue::CoreEntityMissingLinetype {
+                                entity_id: eid,
+                                linetype_id: lt,
+                            });
+                        }
+                    }
+                }
+            }
+            EntityGeometry::Leader {
+                dim_style_id,
+                overrides,
+                annotation_ref,
+                ..
+            } => {
+                if !dim_style_ids.contains(dim_style_id) {
+                    issues.push(IntegrityIssue::CoreEntityMissingDimStyle {
+                        entity_id: eid,
+                        dim_style_id: *dim_style_id,
+                    });
+                }
+                check_dim_overrides(eid, overrides, &mut issues);
+                if let Some(target_id) = annotation_ref {
+                    if !live_entity_ids.contains(target_id) {
+                        issues.push(IntegrityIssue::CoreEntityMissingEntityRef {
+                            entity_id: eid,
+                            target_id: *target_id,
+                        });
+                    }
+                }
+            }
+            EntityGeometry::MLeader {
+                style_id, content, ..
+            } => {
+                if !mleader_style_ids.contains(style_id) {
+                    issues.push(IntegrityIssue::CoreEntityMissingMLeaderStyle {
+                        entity_id: eid,
+                        style_id: *style_id,
+                    });
+                }
+                match content {
+                    MLeaderContent::None => {}
+                    MLeaderContent::MText { text_style_id, .. } => {
+                        if !text_style_ids.contains(text_style_id) {
+                            issues.push(IntegrityIssue::CoreEntityMissingTextStyle {
+                                entity_id: eid,
+                                style_id: *text_style_id,
+                            });
+                        }
+                    }
+                    MLeaderContent::Block { block_id, .. } => {
+                        if !block_ids.contains(block_id) {
+                            issues.push(IntegrityIssue::CoreEntityMissingBlock {
+                                entity_id: eid,
+                                block_id: *block_id,
+                            });
+                        }
+                    }
+                }
+            }
+            EntityGeometry::Table {
+                style_id, cells, ..
+            } => {
+                if !table_style_ids.contains(style_id) {
+                    issues.push(IntegrityIssue::CoreEntityMissingTableStyle {
+                        entity_id: eid,
+                        style_id: *style_id,
+                    });
+                }
+                for cell in cells {
+                    if let Some(ts) = cell.text_style_id {
+                        if !text_style_ids.contains(&ts) {
+                            issues.push(IntegrityIssue::CoreEntityMissingTextStyle {
+                                entity_id: eid,
+                                style_id: ts,
+                            });
+                        }
+                    }
+                    if let TableCellContent::Block { block_id, .. } = &cell.content {
+                        if !block_ids.contains(block_id) {
+                            issues.push(IntegrityIssue::CoreEntityMissingBlock {
+                                entity_id: eid,
+                                block_id: *block_id,
+                            });
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1879,6 +2569,9 @@ pub fn verify_referential_integrity(
             });
         }
     }
+
+    let strict_dim_style =
+        format_version >= FormatVersion::V0_2 || !extended_tables.dim_styles.is_empty();
 
     let is_hard_ref_alive = |r: TypedRef| -> bool {
         match r.kind {
@@ -1894,7 +2587,22 @@ pub fn verify_referential_integrity(
             RefKind::TextStyle => u32::try_from(r.target_id)
                 .ok()
                 .is_some_and(|id| text_style_ids.contains(&TextStyleId(id))),
-            RefKind::DimStyle | RefKind::Unknown(_) => true,
+            RefKind::DimStyle => {
+                if !strict_dim_style {
+                    true
+                } else {
+                    u32::try_from(r.target_id)
+                        .ok()
+                        .is_some_and(|id| dim_style_ids.contains(&DimStyleId(id)))
+                }
+            }
+            RefKind::TableStyle => u32::try_from(r.target_id)
+                .ok()
+                .is_some_and(|id| table_style_ids.contains(&TableStyleId(id))),
+            RefKind::MLeaderStyle => u32::try_from(r.target_id)
+                .ok()
+                .is_some_and(|id| mleader_style_ids.contains(&MLeaderStyleId(id))),
+            RefKind::Unknown(_) => true,
             RefKind::Entity => r.target_id != 0 && live_entity_ids.contains(&EntityId(r.target_id)),
             RefKind::BlobHash => live_blobs.contains(&r.target_id),
         }
@@ -1940,7 +2648,7 @@ pub fn verify_referential_integrity(
                 ..
             } => {
                 if *on_delete != OnDeletePolicy::OrphanPreserve
-                    && !core_entity_ids.contains(target_id)
+                    && !live_entity_ids.contains(target_id)
                 {
                     issues.push(IntegrityIssue::ExtensionRecordDanglingBinding {
                         record_id: rec.record_id,
@@ -1961,7 +2669,7 @@ pub fn verify_referential_integrity(
                 }
                 if *on_any_delete != OnDeletePolicy::OrphanPreserve {
                     for &tid in target_ids {
-                        if !core_entity_ids.contains(&tid) {
+                        if !live_entity_ids.contains(&tid) {
                             issues.push(IntegrityIssue::ExtensionRecordDanglingBinding {
                                 record_id: rec.record_id,
                                 target_id: tid,

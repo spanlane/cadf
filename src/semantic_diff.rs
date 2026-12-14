@@ -25,17 +25,28 @@ use crate::container::{ChunkSource, SliceSource};
 use crate::document::{open_document_for_inspection, Document};
 use crate::error::{Error, Result};
 use crate::extensions::{
-    compute_hard_reachable_refs_by_space, BindingKind, CustomEntityEnvelope, ExtensionRecord,
-    RefKind, TypedRef,
+    compute_hard_reachable_refs_by_space_with_extended, BindingKind, CustomEntityEnvelope,
+    ExtensionRecord, RefKind, TypedRef,
 };
 use crate::limits::Limits;
 use crate::schema::{
-    abs_f64, floor_f64, sqrt_f64, Aabb3, CommonProps, Entity, EntityGeometry, EntityId, HatchLoop,
+    abs_f64, floor_f64, sqrt_f64, Aabb3, AssociativeBinding, CommonProps, DimensionKind, Entity,
+    EntityGeometry, EntityId, HatchLoop, MLeaderContent, TableCellContent, ViewportClip,
     DEFAULT_EXTRUSION_NORMAL,
 };
 use crate::tables::{
-    BlockDefinition, BlockId, Layer, LayerId, Layout, LayoutKind, Linetype, LinetypeId, SpaceId,
-    TextStyle, TextStyleId,
+    BlockDefinition, BlockId, DimStyle, DimStyleId, DimStyleOverrides, Layer, LayerId, Layout,
+    LayoutKind, Linetype, LinetypeId, MLeaderStyle, MLeaderStyleId, SpaceId, TableStyle,
+    TableStyleId, TextStyle, TextStyleId, DIM_OVR_ANGULAR_PRECISION, DIM_OVR_ANGULAR_UNIT_FORMAT,
+    DIM_OVR_ANGULAR_ZERO_SUPPRESSION, DIM_OVR_ARROW_BLOCK_1, DIM_OVR_ARROW_BLOCK_2,
+    DIM_OVR_ARROW_SIZE, DIM_OVR_CENTER_MARK_SIZE, DIM_OVR_DECIMAL_SEPARATOR,
+    DIM_OVR_DIM_LINETYPE_ID, DIM_OVR_DIM_LINE_COLOR, DIM_OVR_DIM_LINE_WEIGHT,
+    DIM_OVR_EXT1_LINETYPE_ID, DIM_OVR_EXT2_LINETYPE_ID, DIM_OVR_EXT_LINE_COLOR,
+    DIM_OVR_EXT_LINE_EXTEND, DIM_OVR_EXT_LINE_OFFSET, DIM_OVR_EXT_LINE_WEIGHT,
+    DIM_OVR_LINEAR_PRECISION, DIM_OVR_LINEAR_SCALE, DIM_OVR_LINEAR_UNIT_FORMAT, DIM_OVR_POST_FIX,
+    DIM_OVR_SCALE_FACTOR, DIM_OVR_SUPPRESS_FLAGS, DIM_OVR_TEXT_ALIGNMENT_FLAGS, DIM_OVR_TEXT_COLOR,
+    DIM_OVR_TEXT_GAP, DIM_OVR_TEXT_HEIGHT, DIM_OVR_TEXT_HORIZONTAL_POS, DIM_OVR_TEXT_STYLE_ID,
+    DIM_OVR_TEXT_VERTICAL_POS, DIM_OVR_TICK_SIZE, DIM_OVR_ZERO_SUPPRESSION,
 };
 
 /// Metadata property keys treated as volatile timestamps when
@@ -158,8 +169,14 @@ pub fn diff_documents_semantic(
     diff_blocks(&ctx_l, &ctx_r, options, &mut entries);
     diff_layouts(&ctx_l, &ctx_r, options, &mut entries);
 
+    // 2b. Extended v0.2 style tables (matched by canonical name)
+    diff_extended_tables(&ctx_l, &ctx_r, options, &mut entries);
+
     // 3. Spaces & Entities + DrawOrder
     let id_remap = diff_spaces(&ctx_l, &ctx_r, options, &mut entries);
+
+    // 3b. Deferred cross-entity EntityId post-pass (ViewportClip::EntityRef, Leader.annotation_ref, AssociativeBinding)
+    verify_remapped_entity_refs(&ctx_l, &ctx_r, &id_remap, &mut entries);
 
     // 4. CustomEntityEnvelopes (payload byte-for-byte)
     diff_custom_entities(&ctx_l, &ctx_r, &id_remap, tol, &mut entries);
@@ -207,12 +224,18 @@ struct DocContext<'a> {
     linetype_names: BTreeMap<LinetypeId, String>,
     text_style_names: BTreeMap<TextStyleId, String>,
     block_names: BTreeMap<BlockId, String>,
+    dim_style_names: BTreeMap<DimStyleId, String>,
+    mleader_style_names: BTreeMap<MLeaderStyleId, String>,
+    table_style_names: BTreeMap<TableStyleId, String>,
     space_keys: BTreeMap<SpaceId, CanonicalSpace>,
     ext_decls: BTreeMap<u16, (String, u16, u16)>,
     ref_layers: BTreeSet<LayerId>,
     ref_linetypes: BTreeSet<LinetypeId>,
     ref_text_styles: BTreeSet<TextStyleId>,
     ref_blocks: BTreeSet<BlockId>,
+    ref_dim_styles: BTreeSet<u64>,
+    ref_mleader_styles: BTreeSet<MLeaderStyleId>,
+    ref_table_styles: BTreeSet<TableStyleId>,
     ref_layout_spaces: BTreeSet<SpaceId>,
 }
 
@@ -259,12 +282,32 @@ impl<'a> DocContext<'a> {
             );
         }
 
-        let reachable =
-            compute_hard_reachable_refs_by_space(&doc.tables, &doc.spaces, &doc.extensions);
+        let mut dim_style_names = BTreeMap::new();
+        for ds in &doc.extended_tables.dim_styles {
+            dim_style_names.insert(ds.id, resolve_str(doc, ds.name));
+        }
+        let mut mleader_style_names = BTreeMap::new();
+        for ms in &doc.extended_tables.mleader_styles {
+            mleader_style_names.insert(ms.id, resolve_str(doc, ms.name));
+        }
+        let mut table_style_names = BTreeMap::new();
+        for ts in &doc.extended_tables.table_styles {
+            table_style_names.insert(ts.id, resolve_str(doc, ts.name));
+        }
+
+        let reachable = compute_hard_reachable_refs_by_space_with_extended(
+            &doc.tables,
+            &doc.extended_tables,
+            &doc.spaces,
+            &doc.extensions,
+        );
         let mut ref_layers = reachable.layers;
         let mut ref_linetypes = reachable.linetypes;
         let mut ref_text_styles = reachable.text_styles;
         let mut ref_blocks = reachable.blocks;
+        let ref_dim_styles = reachable.dim_styles;
+        let ref_mleader_styles = reachable.mleader_styles;
+        let ref_table_styles = reachable.table_styles;
 
         // Also include soft refs and all spaces with entities.
         let mut ref_layout_spaces = BTreeSet::new();
@@ -305,14 +348,41 @@ impl<'a> DocContext<'a> {
             linetype_names,
             text_style_names,
             block_names,
+            dim_style_names,
+            mleader_style_names,
+            table_style_names,
             space_keys,
             ext_decls,
             ref_layers,
             ref_linetypes,
             ref_text_styles,
             ref_blocks,
+            ref_dim_styles,
+            ref_mleader_styles,
+            ref_table_styles,
             ref_layout_spaces,
         }
+    }
+
+    fn dim_style_name(&self, id: DimStyleId) -> String {
+        self.dim_style_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("<dim_style:{}>", id.0))
+    }
+
+    fn mleader_style_name(&self, id: MLeaderStyleId) -> String {
+        self.mleader_style_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("<mleader_style:{}>", id.0))
+    }
+
+    fn table_style_name(&self, id: TableStyleId) -> String {
+        self.table_style_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("<table_style:{}>", id.0))
     }
 
     fn layer_name(&self, id: LayerId) -> String {
@@ -1425,6 +1495,1164 @@ fn geometry_equal(
                 && approx_eq(*csa, *csb, tol)
                 && approx_eq_extrusion(*exa, *exb, tol)
         }
+        (
+            EntityGeometry::Dimension {
+                dim_style_id: dsa,
+                overrides: oa,
+                kind: ka,
+                text_midpoint: mpa,
+                text_override: toa,
+                text_rotation: tra,
+                attachment_point: apa,
+                actual_measurement: ama,
+                assoc_block_id: aba,
+                associative: asa,
+                extrusion: exa,
+            },
+            EntityGeometry::Dimension {
+                dim_style_id: dsb,
+                overrides: ob,
+                kind: kb,
+                text_midpoint: mpb,
+                text_override: tob,
+                text_rotation: trb,
+                attachment_point: apb,
+                actual_measurement: amb,
+                assoc_block_id: abb,
+                associative: asb,
+                extrusion: exb,
+            },
+        ) => {
+            ctx_l.dim_style_name(*dsa) == ctx_r.dim_style_name(*dsb)
+                && dim_overrides_equal(oa, ob, ctx_l, ctx_r, tol)
+                && dim_kind_equal(ka, kb, tol)
+                && approx_eq_opt_pt3(*mpa, *mpb, tol)
+                && toa.map(|s| resolve_str(ctx_l.doc, s)) == tob.map(|s| resolve_str(ctx_r.doc, s))
+                && approx_eq_angle(*tra, *trb, tol)
+                && apa == apb
+                && approx_eq_opt_f64(*ama, *amb, tol)
+                && aba.map(|b| ctx_l.block_name(b)) == abb.map(|b| ctx_r.block_name(b))
+                && associative_shape_equal(asa.as_ref(), asb.as_ref())
+                && approx_eq_extrusion(*exa, *exb, tol)
+        }
+        (
+            EntityGeometry::Viewport {
+                center: ca,
+                width: wa,
+                height: ha,
+                view_center: vca,
+                view_target: vta,
+                view_direction: vda,
+                view_height: vha,
+                twist_angle: taa,
+                lens_length: lla,
+                front_clip_z: fca,
+                back_clip_z: bca,
+                viewport_number: vna,
+                status_flags: sfa,
+                clip: cla,
+                layer_overrides: loa,
+            },
+            EntityGeometry::Viewport {
+                center: cb,
+                width: wb,
+                height: hb,
+                view_center: vcb,
+                view_target: vtb,
+                view_direction: vdb,
+                view_height: vhb,
+                twist_angle: tab,
+                lens_length: llb,
+                front_clip_z: fcb,
+                back_clip_z: bcb,
+                viewport_number: vnb,
+                status_flags: sfb,
+                clip: clb,
+                layer_overrides: lob,
+            },
+        ) => {
+            approx_eq_pt3(*ca, *cb, tol)
+                && approx_eq(*wa, *wb, tol)
+                && approx_eq(*ha, *hb, tol)
+                && approx_eq_pt2(*vca, *vcb, tol)
+                && approx_eq_pt3(*vta, *vtb, tol)
+                && approx_eq_unit_dir3(*vda, *vdb, tol, false)
+                && approx_eq(*vha, *vhb, tol)
+                && approx_eq_angle(*taa, *tab, tol)
+                && approx_eq(*lla, *llb, tol)
+                && approx_eq(*fca, *fcb, tol)
+                && approx_eq(*bca, *bcb, tol)
+                && vna == vnb
+                && sfa == sfb
+                && viewport_clip_equal_ignoring_id(cla.as_ref(), clb.as_ref(), tol)
+                && viewport_layer_overrides_equal(loa, lob, ctx_l, ctx_r)
+        }
+        (
+            EntityGeometry::Ray {
+                origin: oa,
+                direction: da,
+            },
+            EntityGeometry::Ray {
+                origin: ob,
+                direction: db,
+            },
+        ) => approx_eq_pt3(*oa, *ob, tol) && approx_eq_unit_dir3(*da, *db, tol, false),
+        (
+            EntityGeometry::XLine {
+                origin: oa,
+                direction: da,
+            },
+            EntityGeometry::XLine {
+                origin: ob,
+                direction: db,
+            },
+        ) => approx_eq_pt3(*oa, *ob, tol) && approx_eq_unit_dir3(*da, *db, tol, true),
+        (
+            EntityGeometry::Leader {
+                vertices: va,
+                dim_style_id: dsa,
+                overrides: oa,
+                annotation_ref: ara,
+                annotation_type: ata,
+                arrowhead_enabled: aha,
+                hookline_enabled: hla,
+                hookline_positive_x: hpa,
+                spline_path: spa,
+                horizontal_dir: hda,
+                text_height: tha,
+                text_width: twa,
+                associative: asa,
+                extrusion: exa,
+            },
+            EntityGeometry::Leader {
+                vertices: vb,
+                dim_style_id: dsb,
+                overrides: ob,
+                annotation_ref: arb,
+                annotation_type: atb,
+                arrowhead_enabled: ahb,
+                hookline_enabled: hlb,
+                hookline_positive_x: hpb,
+                spline_path: spb,
+                horizontal_dir: hdb,
+                text_height: thb,
+                text_width: twb,
+                associative: asb,
+                extrusion: exb,
+            },
+        ) => {
+            va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(p, q)| approx_eq_pt3(*p, *q, tol))
+                && ctx_l.dim_style_name(*dsa) == ctx_r.dim_style_name(*dsb)
+                && dim_overrides_equal(oa, ob, ctx_l, ctx_r, tol)
+                && ara.is_some() == arb.is_some()
+                && ata == atb
+                && aha == ahb
+                && hla == hlb
+                && hpa == hpb
+                && spa == spb
+                && approx_eq_pt3(*hda, *hdb, tol)
+                && approx_eq(*tha, *thb, tol)
+                && approx_eq(*twa, *twb, tol)
+                && associative_shape_equal(asa.as_ref(), asb.as_ref())
+                && approx_eq_extrusion(*exa, *exb, tol)
+        }
+        (
+            EntityGeometry::MLeader {
+                style_id: sia,
+                leader_clusters: lca,
+                content: cta,
+                scale: sca,
+                leader_type: lta,
+                enable_landing: ela,
+                enable_dogleg: eda,
+                associative: asa,
+                extrusion: exa,
+            },
+            EntityGeometry::MLeader {
+                style_id: sib,
+                leader_clusters: lcb,
+                content: ctb,
+                scale: scb,
+                leader_type: ltb,
+                enable_landing: elb,
+                enable_dogleg: edb,
+                associative: asb,
+                extrusion: exb,
+            },
+        ) => {
+            ctx_l.mleader_style_name(*sia) == ctx_r.mleader_style_name(*sib)
+                && lca.len() == lcb.len()
+                && lca.iter().zip(lcb.iter()).all(|(ca, cb)| {
+                    approx_eq_pt3(ca.landing_point, cb.landing_point, tol)
+                        && approx_eq_pt3(ca.dogleg_vector, cb.dogleg_vector, tol)
+                        && approx_eq(ca.dogleg_length, cb.dogleg_length, tol)
+                        && ca.lines.len() == cb.lines.len()
+                        && ca.lines.iter().zip(cb.lines.iter()).all(|(la, lb)| {
+                            la.vertices.len() == lb.vertices.len()
+                                && la
+                                    .vertices
+                                    .iter()
+                                    .zip(lb.vertices.iter())
+                                    .all(|(p, q)| approx_eq_pt3(*p, *q, tol))
+                        })
+                })
+                && mleader_content_equal(cta, ctb, ctx_l, ctx_r, tol)
+                && approx_eq(*sca, *scb, tol)
+                && lta == ltb
+                && ela == elb
+                && eda == edb
+                && associative_shape_equal(asa.as_ref(), asb.as_ref())
+                && approx_eq_extrusion(*exa, *exb, tol)
+        }
+        (
+            EntityGeometry::Table {
+                style_id: sia,
+                position: pa,
+                direction: da,
+                rows: ra,
+                cols: ca,
+                row_heights: rha,
+                col_widths: cwa,
+                flow_direction: fda,
+                cells: csa,
+                merges: msa,
+                extrusion: exa,
+            },
+            EntityGeometry::Table {
+                style_id: sib,
+                position: pb,
+                direction: db,
+                rows: rb,
+                cols: cb,
+                row_heights: rhb,
+                col_widths: cwb,
+                flow_direction: fdb,
+                cells: csb,
+                merges: msb,
+                extrusion: exb,
+            },
+        ) => {
+            ctx_l.table_style_name(*sia) == ctx_r.table_style_name(*sib)
+                && approx_eq_pt3(*pa, *pb, tol)
+                && approx_eq_unit_dir3(*da, *db, tol, false)
+                && ra == rb
+                && ca == cb
+                && rha.len() == rhb.len()
+                && rha
+                    .iter()
+                    .zip(rhb.iter())
+                    .all(|(x, y)| approx_eq(*x, *y, tol))
+                && cwa.len() == cwb.len()
+                && cwa
+                    .iter()
+                    .zip(cwb.iter())
+                    .all(|(x, y)| approx_eq(*x, *y, tol))
+                && fda == fdb
+                && csa.len() == csb.len()
+                && csa.iter().zip(csb.iter()).all(|(a, b)| {
+                    a.row == b.row
+                        && a.col == b.col
+                        && table_cell_content_equal(&a.content, &b.content, ctx_l, ctx_r, tol)
+                        && a.text_style_id.map(|s| ctx_l.text_style_name(s))
+                            == b.text_style_id.map(|s| ctx_r.text_style_name(s))
+                        && approx_eq_opt_f64(a.text_height, b.text_height, tol)
+                        && a.text_color == b.text_color
+                        && a.background_color == b.background_color
+                        && a.alignment == b.alignment
+                        && approx_eq_angle(a.rotation, b.rotation, tol)
+                        && match (a.margins, b.margins) {
+                            (None, None) => true,
+                            (Some(ma), Some(mb)) => approx_eq_pt2(ma, mb, tol),
+                            _ => false,
+                        }
+                        && a.border_mask == b.border_mask
+                        && a.border_color == b.border_color
+                        && a.border_lineweight == b.border_lineweight
+                })
+                && msa == msb
+                && approx_eq_extrusion(*exa, *exb, tol)
+        }
+        _ => false,
+    }
+}
+
+fn diff_extended_tables(
+    ctx_l: &DocContext<'_>,
+    ctx_r: &DocContext<'_>,
+    options: &SemanticDiffOptions,
+    entries: &mut Vec<SemanticDiffEntry>,
+) {
+    let tol = options.tol;
+
+    // 1. DimStyles
+    let mut ds_l: BTreeMap<String, &DimStyle> = BTreeMap::new();
+    for ds in &ctx_l.doc.extended_tables.dim_styles {
+        if options.ignore_unreferenced_tables && !ctx_l.ref_dim_styles.contains(&u64::from(ds.id.0))
+        {
+            continue;
+        }
+        ds_l.insert(resolve_str(ctx_l.doc, ds.name), ds);
+    }
+    let mut ds_r: BTreeMap<String, &DimStyle> = BTreeMap::new();
+    for ds in &ctx_r.doc.extended_tables.dim_styles {
+        if options.ignore_unreferenced_tables && !ctx_r.ref_dim_styles.contains(&u64::from(ds.id.0))
+        {
+            continue;
+        }
+        ds_r.insert(resolve_str(ctx_r.doc, ds.name), ds);
+    }
+    let mut ds_names = BTreeSet::new();
+    ds_names.extend(ds_l.keys().cloned());
+    ds_names.extend(ds_r.keys().cloned());
+    for name in ds_names {
+        match (ds_l.get(&name), ds_r.get(&name)) {
+            (Some(_), None) => push_diff(
+                entries,
+                format!("extended_tables.dim_style[{name:?}]"),
+                "removed".to_string(),
+            ),
+            (None, Some(_)) => push_diff(
+                entries,
+                format!("extended_tables.dim_style[{name:?}]"),
+                "added".to_string(),
+            ),
+            (Some(a), Some(b)) => {
+                let eq = ctx_l.text_style_name(a.text_style_id)
+                    == ctx_r.text_style_name(b.text_style_id)
+                    && a.dim_linetype_id.map(|id| ctx_l.linetype_name(id))
+                        == b.dim_linetype_id.map(|id| ctx_r.linetype_name(id))
+                    && a.ext1_linetype_id.map(|id| ctx_l.linetype_name(id))
+                        == b.ext1_linetype_id.map(|id| ctx_r.linetype_name(id))
+                    && a.ext2_linetype_id.map(|id| ctx_l.linetype_name(id))
+                        == b.ext2_linetype_id.map(|id| ctx_r.linetype_name(id))
+                    && a.arrow_block_1.map(|id| ctx_l.block_name(id))
+                        == b.arrow_block_1.map(|id| ctx_r.block_name(id))
+                    && a.arrow_block_2.map(|id| ctx_l.block_name(id))
+                        == b.arrow_block_2.map(|id| ctx_r.block_name(id))
+                    && a.leader_arrow_block.map(|id| ctx_l.block_name(id))
+                        == b.leader_arrow_block.map(|id| ctx_r.block_name(id))
+                    && approx_eq(a.text_height, b.text_height, tol)
+                    && approx_eq(a.arrow_size, b.arrow_size, tol)
+                    && approx_eq(a.ext_line_offset, b.ext_line_offset, tol)
+                    && approx_eq(a.ext_line_extend, b.ext_line_extend, tol)
+                    && approx_eq(a.text_gap, b.text_gap, tol)
+                    && approx_eq(a.scale_factor, b.scale_factor, tol)
+                    && approx_eq(a.linear_scale, b.linear_scale, tol)
+                    && approx_eq(a.tick_size, b.tick_size, tol)
+                    && approx_eq(a.center_mark_size, b.center_mark_size, tol)
+                    && approx_eq(a.dim_line_increment, b.dim_line_increment, tol)
+                    && approx_eq(a.rounding, b.rounding, tol)
+                    && a.dim_line_color == b.dim_line_color
+                    && a.ext_line_color == b.ext_line_color
+                    && a.text_color == b.text_color
+                    && a.dim_line_weight == b.dim_line_weight
+                    && a.ext_line_weight == b.ext_line_weight
+                    && a.linear_precision == b.linear_precision
+                    && a.angular_precision == b.angular_precision
+                    && a.linear_unit_format == b.linear_unit_format
+                    && a.angular_unit_format == b.angular_unit_format
+                    && a.zero_suppression == b.zero_suppression
+                    && a.angular_zero_suppression == b.angular_zero_suppression
+                    && a.decimal_separator == b.decimal_separator
+                    && a.text_vertical_pos == b.text_vertical_pos
+                    && a.text_horizontal_pos == b.text_horizontal_pos
+                    && a.text_alignment_flags == b.text_alignment_flags
+                    && a.suppress_flags == b.suppress_flags
+                    && resolve_str(ctx_l.doc, a.post_fix) == resolve_str(ctx_r.doc, b.post_fix)
+                    && a.alt_units_enabled == b.alt_units_enabled
+                    && approx_eq(a.alt_scale, b.alt_scale, tol)
+                    && a.alt_precision == b.alt_precision
+                    && resolve_str(ctx_l.doc, a.alt_post_fix)
+                        == resolve_str(ctx_r.doc, b.alt_post_fix);
+                if !eq {
+                    push_diff(
+                        entries,
+                        format!("extended_tables.dim_style[{name:?}]"),
+                        "properties differ".to_string(),
+                    );
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    // 2. MLeaderStyles
+    let mut ms_l: BTreeMap<String, &MLeaderStyle> = BTreeMap::new();
+    for ms in &ctx_l.doc.extended_tables.mleader_styles {
+        if options.ignore_unreferenced_tables && !ctx_l.ref_mleader_styles.contains(&ms.id) {
+            continue;
+        }
+        ms_l.insert(resolve_str(ctx_l.doc, ms.name), ms);
+    }
+    let mut ms_r: BTreeMap<String, &MLeaderStyle> = BTreeMap::new();
+    for ms in &ctx_r.doc.extended_tables.mleader_styles {
+        if options.ignore_unreferenced_tables && !ctx_r.ref_mleader_styles.contains(&ms.id) {
+            continue;
+        }
+        ms_r.insert(resolve_str(ctx_r.doc, ms.name), ms);
+    }
+    let mut ms_names = BTreeSet::new();
+    ms_names.extend(ms_l.keys().cloned());
+    ms_names.extend(ms_r.keys().cloned());
+    for name in ms_names {
+        match (ms_l.get(&name), ms_r.get(&name)) {
+            (Some(_), None) => push_diff(
+                entries,
+                format!("extended_tables.mleader_style[{name:?}]"),
+                "removed".to_string(),
+            ),
+            (None, Some(_)) => push_diff(
+                entries,
+                format!("extended_tables.mleader_style[{name:?}]"),
+                "added".to_string(),
+            ),
+            (Some(a), Some(b)) => {
+                let eq = ctx_l.text_style_name(a.text_style_id)
+                    == ctx_r.text_style_name(b.text_style_id)
+                    && a.arrow_block_id.map(|id| ctx_l.block_name(id))
+                        == b.arrow_block_id.map(|id| ctx_r.block_name(id))
+                    && a.content_block_id.map(|id| ctx_l.block_name(id))
+                        == b.content_block_id.map(|id| ctx_r.block_name(id))
+                    && a.leader_linetype_id.map(|id| ctx_l.linetype_name(id))
+                        == b.leader_linetype_id.map(|id| ctx_r.linetype_name(id))
+                    && a.leader_color == b.leader_color
+                    && a.text_color == b.text_color
+                    && a.leader_lineweight == b.leader_lineweight
+                    && a.leader_type == b.leader_type
+                    && a.content_type == b.content_type
+                    && approx_eq(a.arrow_size, b.arrow_size, tol)
+                    && approx_eq(a.text_height, b.text_height, tol)
+                    && approx_eq(a.dogleg_length, b.dogleg_length, tol)
+                    && approx_eq(a.landing_gap, b.landing_gap, tol)
+                    && a.enable_landing == b.enable_landing
+                    && a.enable_dogleg == b.enable_dogleg
+                    && approx_eq(a.scale, b.scale, tol);
+                if !eq {
+                    push_diff(
+                        entries,
+                        format!("extended_tables.mleader_style[{name:?}]"),
+                        "properties differ".to_string(),
+                    );
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    // 3. TableStyles
+    let mut ts_l: BTreeMap<String, &TableStyle> = BTreeMap::new();
+    for ts in &ctx_l.doc.extended_tables.table_styles {
+        if options.ignore_unreferenced_tables && !ctx_l.ref_table_styles.contains(&ts.id) {
+            continue;
+        }
+        ts_l.insert(resolve_str(ctx_l.doc, ts.name), ts);
+    }
+    let mut ts_r: BTreeMap<String, &TableStyle> = BTreeMap::new();
+    for ts in &ctx_r.doc.extended_tables.table_styles {
+        if options.ignore_unreferenced_tables && !ctx_r.ref_table_styles.contains(&ts.id) {
+            continue;
+        }
+        ts_r.insert(resolve_str(ctx_r.doc, ts.name), ts);
+    }
+    let mut ts_names = BTreeSet::new();
+    ts_names.extend(ts_l.keys().cloned());
+    ts_names.extend(ts_r.keys().cloned());
+    for name in ts_names {
+        match (ts_l.get(&name), ts_r.get(&name)) {
+            (Some(_), None) => push_diff(
+                entries,
+                format!("extended_tables.table_style[{name:?}]"),
+                "removed".to_string(),
+            ),
+            (None, Some(_)) => push_diff(
+                entries,
+                format!("extended_tables.table_style[{name:?}]"),
+                "added".to_string(),
+            ),
+            (Some(a), Some(b)) => {
+                let eq = ctx_l.text_style_name(a.text_style_id)
+                    == ctx_r.text_style_name(b.text_style_id)
+                    && a.flow_direction == b.flow_direction
+                    && approx_eq(a.horizontal_cell_margin, b.horizontal_cell_margin, tol)
+                    && approx_eq(a.vertical_cell_margin, b.vertical_cell_margin, tol)
+                    && a.title_suppressed == b.title_suppressed
+                    && a.header_suppressed == b.header_suppressed
+                    && approx_eq(a.title_text_height, b.title_text_height, tol)
+                    && approx_eq(a.header_text_height, b.header_text_height, tol)
+                    && approx_eq(a.data_text_height, b.data_text_height, tol)
+                    && a.grid_color == b.grid_color
+                    && a.text_color == b.text_color
+                    && a.fill_color == b.fill_color;
+                if !eq {
+                    push_diff(
+                        entries,
+                        format!("extended_tables.table_style[{name:?}]"),
+                        "properties differ".to_string(),
+                    );
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// Deferred post-pass verifying cross-entity `EntityId` references on matched v0.2 entities
+/// (`ViewportClip::EntityRef`, `Leader.annotation_ref`, and `AssociativeBinding.anchors[].target_id`)
+/// using the completed `id_remap` table.
+fn verify_remapped_entity_refs(
+    ctx_l: &DocContext<'_>,
+    ctx_r: &DocContext<'_>,
+    id_remap: &BTreeMap<EntityId, EntityId>,
+    entries: &mut Vec<SemanticDiffEntry>,
+) {
+    let mut left_by_id: BTreeMap<EntityId, &Entity> = BTreeMap::new();
+    for ents in ctx_l.doc.spaces.values() {
+        for e in ents {
+            left_by_id.insert(e.common.entity_id, e);
+        }
+    }
+    let mut right_by_id: BTreeMap<EntityId, &Entity> = BTreeMap::new();
+    for ents in ctx_r.doc.spaces.values() {
+        for e in ents {
+            right_by_id.insert(e.common.entity_id, e);
+        }
+    }
+
+    let remap_id = |lid: EntityId| -> EntityId { id_remap.get(&lid).copied().unwrap_or(lid) };
+
+    for (&lid, &rid) in id_remap {
+        let (Some(el), Some(er)) = (left_by_id.get(&lid), right_by_id.get(&rid)) else {
+            continue;
+        };
+        match (&el.geometry, &er.geometry) {
+            (
+                EntityGeometry::Viewport {
+                    clip: Some(ViewportClip::EntityRef(tl)),
+                    ..
+                },
+                EntityGeometry::Viewport {
+                    clip: Some(ViewportClip::EntityRef(tr)),
+                    ..
+                },
+            ) => {
+                if remap_id(*tl) != *tr {
+                    push_diff(
+                        entries,
+                        format!("entity[{}].viewport.clip", lid.0),
+                        format!(
+                            "remapped clip entity mismatch: expected {}, got {}",
+                            remap_id(*tl).0,
+                            tr.0
+                        ),
+                    );
+                }
+            }
+            (
+                EntityGeometry::Leader {
+                    annotation_ref: Some(tl),
+                    associative: al,
+                    ..
+                },
+                EntityGeometry::Leader {
+                    annotation_ref: Some(tr),
+                    associative: ar,
+                    ..
+                },
+            ) => {
+                if remap_id(*tl) != *tr {
+                    push_diff(
+                        entries,
+                        format!("entity[{}].leader.annotation_ref", lid.0),
+                        format!(
+                            "remapped annotation_ref mismatch: expected {}, got {}",
+                            remap_id(*tl).0,
+                            tr.0
+                        ),
+                    );
+                }
+                check_remapped_associative(lid, al.as_ref(), ar.as_ref(), &remap_id, entries);
+            }
+            (
+                EntityGeometry::Dimension {
+                    associative: al, ..
+                },
+                EntityGeometry::Dimension {
+                    associative: ar, ..
+                },
+            )
+            | (
+                EntityGeometry::Leader {
+                    associative: al, ..
+                },
+                EntityGeometry::Leader {
+                    associative: ar, ..
+                },
+            )
+            | (
+                EntityGeometry::MLeader {
+                    associative: al, ..
+                },
+                EntityGeometry::MLeader {
+                    associative: ar, ..
+                },
+            ) => {
+                check_remapped_associative(lid, al.as_ref(), ar.as_ref(), &remap_id, entries);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_remapped_associative(
+    entity_id: EntityId,
+    al: Option<&AssociativeBinding>,
+    ar: Option<&AssociativeBinding>,
+    remap_id: &impl Fn(EntityId) -> EntityId,
+    entries: &mut Vec<SemanticDiffEntry>,
+) {
+    if let (Some(bl), Some(br)) = (al, ar) {
+        if bl.anchors.len() != br.anchors.len() {
+            push_diff(
+                entries,
+                format!("entity[{}].associative", entity_id.0),
+                format!(
+                    "anchor count mismatch: {} vs {}",
+                    bl.anchors.len(),
+                    br.anchors.len()
+                ),
+            );
+            return;
+        }
+        for (idx, (anc_l, anc_r)) in bl.anchors.iter().zip(br.anchors.iter()).enumerate() {
+            if remap_id(anc_l.target_id) != anc_r.target_id {
+                push_diff(
+                    entries,
+                    format!("entity[{}].associative.anchor[{idx}]", entity_id.0),
+                    format!(
+                        "remapped target_id mismatch: expected {}, got {}",
+                        remap_id(anc_l.target_id).0,
+                        anc_r.target_id.0
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn approx_eq_opt_f64(a: Option<f64>, b: Option<f64>, tol: f64) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => approx_eq(x, y, tol),
+        _ => false,
+    }
+}
+
+fn approx_eq_opt_pt3(a: Option<[f64; 3]>, b: Option<[f64; 3]>, tol: f64) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => approx_eq_pt3(x, y, tol),
+        _ => false,
+    }
+}
+
+fn approx_eq_unit_dir3(a: [f64; 3], b: [f64; 3], tol: f64, allow_opposite: bool) -> bool {
+    let la = sqrt_f64(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    let lb = sqrt_f64(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    if la <= 1e-12 || lb <= 1e-12 {
+        return false;
+    }
+    let ua = [a[0] / la, a[1] / la, a[2] / la];
+    let ub = [b[0] / lb, b[1] / lb, b[2] / lb];
+    let same = approx_eq_pt3(ua, ub, tol);
+    if same || !allow_opposite {
+        same
+    } else {
+        approx_eq_pt3(ua, [-ub[0], -ub[1], -ub[2]], tol)
+    }
+}
+
+fn associative_shape_equal(a: Option<&AssociativeBinding>, b: Option<&AssociativeBinding>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(al), Some(ar)) => {
+            al.on_delete == ar.on_delete
+                && al.on_target_modify == ar.on_target_modify
+                && al.anchors.len() == ar.anchors.len()
+                && al
+                    .anchors
+                    .iter()
+                    .zip(ar.anchors.iter())
+                    .all(|(x, y)| x.sub_element == y.sub_element)
+        }
+        _ => false,
+    }
+}
+
+fn dim_overrides_equal(
+    a: &DimStyleOverrides,
+    b: &DimStyleOverrides,
+    ctx_l: &DocContext<'_>,
+    ctx_r: &DocContext<'_>,
+    tol: f64,
+) -> bool {
+    if a.mask != b.mask {
+        return false;
+    }
+    let (Some(va), Some(vb)) = (a.values.as_deref(), b.values.as_deref()) else {
+        return a.mask == 0 && b.mask == 0;
+    };
+    let m = a.mask;
+    if (m & DIM_OVR_TEXT_STYLE_ID) != 0
+        && ctx_l.text_style_name(va.text_style_id) != ctx_r.text_style_name(vb.text_style_id)
+    {
+        return false;
+    }
+    if (m & DIM_OVR_TEXT_HEIGHT) != 0 && !approx_eq(va.text_height, vb.text_height, tol) {
+        return false;
+    }
+    if (m & DIM_OVR_ARROW_SIZE) != 0 && !approx_eq(va.arrow_size, vb.arrow_size, tol) {
+        return false;
+    }
+    if (m & DIM_OVR_EXT_LINE_OFFSET) != 0 && !approx_eq(va.ext_line_offset, vb.ext_line_offset, tol)
+    {
+        return false;
+    }
+    if (m & DIM_OVR_EXT_LINE_EXTEND) != 0 && !approx_eq(va.ext_line_extend, vb.ext_line_extend, tol)
+    {
+        return false;
+    }
+    if (m & DIM_OVR_TEXT_GAP) != 0 && !approx_eq(va.text_gap, vb.text_gap, tol) {
+        return false;
+    }
+    if (m & DIM_OVR_SCALE_FACTOR) != 0 && !approx_eq(va.scale_factor, vb.scale_factor, tol) {
+        return false;
+    }
+    if (m & DIM_OVR_LINEAR_SCALE) != 0 && !approx_eq(va.linear_scale, vb.linear_scale, tol) {
+        return false;
+    }
+    if (m & DIM_OVR_TICK_SIZE) != 0 && !approx_eq(va.tick_size, vb.tick_size, tol) {
+        return false;
+    }
+    if (m & DIM_OVR_CENTER_MARK_SIZE) != 0
+        && !approx_eq(va.center_mark_size, vb.center_mark_size, tol)
+    {
+        return false;
+    }
+    if (m & DIM_OVR_DIM_LINE_COLOR) != 0 && va.dim_line_color != vb.dim_line_color {
+        return false;
+    }
+    if (m & DIM_OVR_EXT_LINE_COLOR) != 0 && va.ext_line_color != vb.ext_line_color {
+        return false;
+    }
+    if (m & DIM_OVR_TEXT_COLOR) != 0 && va.text_color != vb.text_color {
+        return false;
+    }
+    if (m & DIM_OVR_DIM_LINE_WEIGHT) != 0 && va.dim_line_weight != vb.dim_line_weight {
+        return false;
+    }
+    if (m & DIM_OVR_EXT_LINE_WEIGHT) != 0 && va.ext_line_weight != vb.ext_line_weight {
+        return false;
+    }
+    if (m & DIM_OVR_LINEAR_PRECISION) != 0 && va.linear_precision != vb.linear_precision {
+        return false;
+    }
+    if (m & DIM_OVR_ANGULAR_PRECISION) != 0 && va.angular_precision != vb.angular_precision {
+        return false;
+    }
+    if (m & DIM_OVR_LINEAR_UNIT_FORMAT) != 0 && va.linear_unit_format != vb.linear_unit_format {
+        return false;
+    }
+    if (m & DIM_OVR_ANGULAR_UNIT_FORMAT) != 0 && va.angular_unit_format != vb.angular_unit_format {
+        return false;
+    }
+    if (m & DIM_OVR_ZERO_SUPPRESSION) != 0 && va.zero_suppression != vb.zero_suppression {
+        return false;
+    }
+    if (m & DIM_OVR_ANGULAR_ZERO_SUPPRESSION) != 0
+        && va.angular_zero_suppression != vb.angular_zero_suppression
+    {
+        return false;
+    }
+    if (m & DIM_OVR_DECIMAL_SEPARATOR) != 0 && va.decimal_separator != vb.decimal_separator {
+        return false;
+    }
+    if (m & DIM_OVR_TEXT_VERTICAL_POS) != 0 && va.text_vertical_pos != vb.text_vertical_pos {
+        return false;
+    }
+    if (m & DIM_OVR_TEXT_HORIZONTAL_POS) != 0 && va.text_horizontal_pos != vb.text_horizontal_pos {
+        return false;
+    }
+    if (m & DIM_OVR_TEXT_ALIGNMENT_FLAGS) != 0 && va.text_alignment_flags != vb.text_alignment_flags
+    {
+        return false;
+    }
+    if (m & DIM_OVR_SUPPRESS_FLAGS) != 0 && va.suppress_flags != vb.suppress_flags {
+        return false;
+    }
+    if (m & DIM_OVR_POST_FIX) != 0
+        && resolve_str(ctx_l.doc, va.post_fix) != resolve_str(ctx_r.doc, vb.post_fix)
+    {
+        return false;
+    }
+    if (m & DIM_OVR_ARROW_BLOCK_1) != 0
+        && va.arrow_block_1.map(|id| ctx_l.block_name(id))
+            != vb.arrow_block_1.map(|id| ctx_r.block_name(id))
+    {
+        return false;
+    }
+    if (m & DIM_OVR_ARROW_BLOCK_2) != 0
+        && va.arrow_block_2.map(|id| ctx_l.block_name(id))
+            != vb.arrow_block_2.map(|id| ctx_r.block_name(id))
+    {
+        return false;
+    }
+    if (m & DIM_OVR_DIM_LINETYPE_ID) != 0
+        && va.dim_linetype_id.map(|id| ctx_l.linetype_name(id))
+            != vb.dim_linetype_id.map(|id| ctx_r.linetype_name(id))
+    {
+        return false;
+    }
+    if (m & DIM_OVR_EXT1_LINETYPE_ID) != 0
+        && va.ext1_linetype_id.map(|id| ctx_l.linetype_name(id))
+            != vb.ext1_linetype_id.map(|id| ctx_r.linetype_name(id))
+    {
+        return false;
+    }
+    if (m & DIM_OVR_EXT2_LINETYPE_ID) != 0
+        && va.ext2_linetype_id.map(|id| ctx_l.linetype_name(id))
+            != vb.ext2_linetype_id.map(|id| ctx_r.linetype_name(id))
+    {
+        return false;
+    }
+    true
+}
+
+fn dim_kind_equal(a: &DimensionKind, b: &DimensionKind, tol: f64) -> bool {
+    match (a, b) {
+        (
+            DimensionKind::Linear {
+                def_point_1: p1a,
+                def_point_2: p2a,
+                dim_line_point: dla,
+                rotation: ra,
+                oblique_angle: oa,
+            },
+            DimensionKind::Linear {
+                def_point_1: p1b,
+                def_point_2: p2b,
+                dim_line_point: dlb,
+                rotation: rb,
+                oblique_angle: ob,
+            },
+        ) => {
+            approx_eq_pt3(*p1a, *p1b, tol)
+                && approx_eq_pt3(*p2a, *p2b, tol)
+                && approx_eq_pt3(*dla, *dlb, tol)
+                && approx_eq_angle(*ra, *rb, tol)
+                && approx_eq_angle(*oa, *ob, tol)
+        }
+        (
+            DimensionKind::Aligned {
+                def_point_1: p1a,
+                def_point_2: p2a,
+                dim_line_point: dla,
+                oblique_angle: oa,
+            },
+            DimensionKind::Aligned {
+                def_point_1: p1b,
+                def_point_2: p2b,
+                dim_line_point: dlb,
+                oblique_angle: ob,
+            },
+        ) => {
+            approx_eq_pt3(*p1a, *p1b, tol)
+                && approx_eq_pt3(*p2a, *p2b, tol)
+                && approx_eq_pt3(*dla, *dlb, tol)
+                && approx_eq_angle(*oa, *ob, tol)
+        }
+        (
+            DimensionKind::Angular {
+                line1_start: a1,
+                line1_end: a2,
+                line2_start: a3,
+                line2_end: a4,
+                arc_point: a5,
+            },
+            DimensionKind::Angular {
+                line1_start: b1,
+                line1_end: b2,
+                line2_start: b3,
+                line2_end: b4,
+                arc_point: b5,
+            },
+        ) => {
+            approx_eq_pt3(*a1, *b1, tol)
+                && approx_eq_pt3(*a2, *b2, tol)
+                && approx_eq_pt3(*a3, *b3, tol)
+                && approx_eq_pt3(*a4, *b4, tol)
+                && approx_eq_pt3(*a5, *b5, tol)
+        }
+        (
+            DimensionKind::Angular3P {
+                vertex: va,
+                point_1: p1a,
+                point_2: p2a,
+                arc_point: apa,
+            },
+            DimensionKind::Angular3P {
+                vertex: vb,
+                point_1: p1b,
+                point_2: p2b,
+                arc_point: apb,
+            },
+        ) => {
+            approx_eq_pt3(*va, *vb, tol)
+                && approx_eq_pt3(*p1a, *p1b, tol)
+                && approx_eq_pt3(*p2a, *p2b, tol)
+                && approx_eq_pt3(*apa, *apb, tol)
+        }
+        (
+            DimensionKind::Diameter {
+                chord_point_1: a1,
+                chord_point_2: a2,
+                leader_length: la,
+            },
+            DimensionKind::Diameter {
+                chord_point_1: b1,
+                chord_point_2: b2,
+                leader_length: lb,
+            },
+        ) => {
+            approx_eq_pt3(*a1, *b1, tol) && approx_eq_pt3(*a2, *b2, tol) && approx_eq(*la, *lb, tol)
+        }
+        (
+            DimensionKind::Radius {
+                center: ca,
+                chord_point: pa,
+                leader_length: la,
+            },
+            DimensionKind::Radius {
+                center: cb,
+                chord_point: pb,
+                leader_length: lb,
+            },
+        ) => {
+            approx_eq_pt3(*ca, *cb, tol) && approx_eq_pt3(*pa, *pb, tol) && approx_eq(*la, *lb, tol)
+        }
+        (
+            DimensionKind::Ordinate {
+                feature_point: fa,
+                leader_end: la,
+                is_x_datum: xa,
+                origin: oa,
+            },
+            DimensionKind::Ordinate {
+                feature_point: fb,
+                leader_end: lb,
+                is_x_datum: xb,
+                origin: ob,
+            },
+        ) => {
+            approx_eq_pt3(*fa, *fb, tol)
+                && approx_eq_pt3(*la, *lb, tol)
+                && xa == xb
+                && approx_eq_pt3(*oa, *ob, tol)
+        }
+        (
+            DimensionKind::ArcLength {
+                center: ca,
+                point_1: p1a,
+                point_2: p2a,
+                arc_point: apa,
+                is_partial: ipa,
+            },
+            DimensionKind::ArcLength {
+                center: cb,
+                point_1: p1b,
+                point_2: p2b,
+                arc_point: apb,
+                is_partial: ipb,
+            },
+        ) => {
+            approx_eq_pt3(*ca, *cb, tol)
+                && approx_eq_pt3(*p1a, *p1b, tol)
+                && approx_eq_pt3(*p2a, *p2b, tol)
+                && approx_eq_pt3(*apa, *apb, tol)
+                && ipa == ipb
+        }
+        _ => false,
+    }
+}
+
+fn viewport_clip_equal_ignoring_id(
+    a: Option<&ViewportClip>,
+    b: Option<&ViewportClip>,
+    tol: f64,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ViewportClip::EntityRef(_)), Some(ViewportClip::EntityRef(_))) => true,
+        (
+            Some(ViewportClip::InlineLoop {
+                vertices: va,
+                bulges: ba,
+            }),
+            Some(ViewportClip::InlineLoop {
+                vertices: vb,
+                bulges: bb,
+            }),
+        ) => {
+            va.len() == vb.len()
+                && va
+                    .iter()
+                    .zip(vb.iter())
+                    .all(|(p, q)| approx_eq_pt2(*p, *q, tol))
+                && sparse_bulges_equal(ba, bb, tol)
+        }
+        _ => false,
+    }
+}
+
+fn viewport_layer_overrides_equal(
+    a: &[crate::schema::ViewportLayerOverride],
+    b: &[crate::schema::ViewportLayerOverride],
+    ctx_l: &DocContext<'_>,
+    ctx_r: &DocContext<'_>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let map_a: BTreeMap<String, &crate::schema::ViewportLayerOverride> = a
+        .iter()
+        .map(|o| (ctx_l.layer_name(o.layer_id), o))
+        .collect();
+    let map_b: BTreeMap<String, &crate::schema::ViewportLayerOverride> = b
+        .iter()
+        .map(|o| (ctx_r.layer_name(o.layer_id), o))
+        .collect();
+    map_a.len() == map_b.len()
+        && map_a.iter().zip(map_b.iter()).all(|((ka, oa), (kb, ob))| {
+            ka == kb
+                && oa.frozen == ob.frozen
+                && oa.color == ob.color
+                && oa.linetype_id.map(|id| ctx_l.linetype_name(id))
+                    == ob.linetype_id.map(|id| ctx_r.linetype_name(id))
+                && oa.lineweight == ob.lineweight
+                && oa.transparency == ob.transparency
+        })
+}
+
+fn mleader_content_equal(
+    a: &MLeaderContent,
+    b: &MLeaderContent,
+    ctx_l: &DocContext<'_>,
+    ctx_r: &DocContext<'_>,
+    tol: f64,
+) -> bool {
+    match (a, b) {
+        (MLeaderContent::None, MLeaderContent::None) => true,
+        (
+            MLeaderContent::MText {
+                position: pa,
+                direction: da,
+                text: ta,
+                text_style_id: tsa,
+                text_height: tha,
+                width: wa,
+                rotation: ra,
+                attachment: aa,
+                color: ca,
+            },
+            MLeaderContent::MText {
+                position: pb,
+                direction: db,
+                text: tb,
+                text_style_id: tsb,
+                text_height: thb,
+                width: wb,
+                rotation: rb,
+                attachment: ab,
+                color: cb,
+            },
+        ) => {
+            approx_eq_pt3(*pa, *pb, tol)
+                && approx_eq_pt3(*da, *db, tol)
+                && resolve_str(ctx_l.doc, *ta) == resolve_str(ctx_r.doc, *tb)
+                && ctx_l.text_style_name(*tsa) == ctx_r.text_style_name(*tsb)
+                && approx_eq(*tha, *thb, tol)
+                && approx_eq(*wa, *wb, tol)
+                && approx_eq_angle(*ra, *rb, tol)
+                && aa == ab
+                && ca == cb
+        }
+        (
+            MLeaderContent::Block {
+                block_id: bia,
+                position: pa,
+                scale: sca,
+                rotation: ra,
+                color: ca,
+                attributes: ata,
+            },
+            MLeaderContent::Block {
+                block_id: bib,
+                position: pb,
+                scale: scb,
+                rotation: rb,
+                color: cb,
+                attributes: atb,
+            },
+        ) => {
+            ctx_l.block_name(*bia) == ctx_r.block_name(*bib)
+                && approx_eq_pt3(*pa, *pb, tol)
+                && approx_eq_pt3(*sca, *scb, tol)
+                && approx_eq_angle(*ra, *rb, tol)
+                && ca == cb
+                && ata.len() == atb.len()
+                && ata.iter().zip(atb.iter()).all(|(&(t1, v1), &(t2, v2))| {
+                    resolve_str(ctx_l.doc, t1) == resolve_str(ctx_r.doc, t2)
+                        && resolve_str(ctx_l.doc, v1) == resolve_str(ctx_r.doc, v2)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn table_cell_content_equal(
+    a: &TableCellContent,
+    b: &TableCellContent,
+    ctx_l: &DocContext<'_>,
+    ctx_r: &DocContext<'_>,
+    tol: f64,
+) -> bool {
+    match (a, b) {
+        (TableCellContent::Empty, TableCellContent::Empty) => true,
+        (TableCellContent::Text(ta), TableCellContent::Text(tb)) => {
+            resolve_str(ctx_l.doc, *ta) == resolve_str(ctx_r.doc, *tb)
+        }
+        (
+            TableCellContent::Block {
+                block_id: bia,
+                scale: sa,
+                rotation: ra,
+                auto_fit: afa,
+            },
+            TableCellContent::Block {
+                block_id: bib,
+                scale: sb,
+                rotation: rb,
+                auto_fit: afb,
+            },
+        ) => {
+            ctx_l.block_name(*bia) == ctx_r.block_name(*bib)
+                && approx_eq(*sa, *sb, tol)
+                && approx_eq_angle(*ra, *rb, tol)
+                && afa == afb
+        }
         _ => false,
     }
 }
@@ -1486,6 +2714,9 @@ enum CanonicalRef {
     BlockDef(String, u8),
     Linetype(String, u8),
     TextStyle(String, u8),
+    DimStyle(String, u8),
+    TableStyle(String, u8),
+    MLeaderStyle(String, u8),
     Entity(u64, u8),
     Raw(u8, u8, u64),
 }
@@ -1512,6 +2743,22 @@ fn canonicalize_refs(
                 RefKind::TextStyle => {
                     CanonicalRef::TextStyle(ctx.text_style_name(TextStyleId(r.target_id as u32)), s)
                 }
+                RefKind::DimStyle => {
+                    if let Ok(raw) = u32::try_from(r.target_id) {
+                        if let Some(name) = ctx.dim_style_names.get(&DimStyleId(raw)) {
+                            return CanonicalRef::DimStyle(name.clone(), s);
+                        }
+                    }
+                    CanonicalRef::Raw(r.kind.to_u8(), s, r.target_id)
+                }
+                RefKind::TableStyle => CanonicalRef::TableStyle(
+                    ctx.table_style_name(TableStyleId(r.target_id as u32)),
+                    s,
+                ),
+                RefKind::MLeaderStyle => CanonicalRef::MLeaderStyle(
+                    ctx.mleader_style_name(MLeaderStyleId(r.target_id as u32)),
+                    s,
+                ),
                 RefKind::Entity => {
                     let mapped = id_remap
                         .and_then(|m| m.get(&EntityId(r.target_id)).copied())

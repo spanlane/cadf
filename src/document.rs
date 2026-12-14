@@ -18,10 +18,12 @@ use crate::container::{
 };
 use crate::error::{Error, Result};
 use crate::extensions::{
-    decode_extensions_chunk, detect_stale_bindings, encode_extensions_chunk,
-    purge_unreferenced_tables_by_space, reconcile_extensions_on_save_iter,
-    verify_referential_integrity, BindingKind, CustomEntityEnvelope, ExtensionRecord,
-    ExtensionStore, IntegrityIssue, PurgeReport, ReconcileOptions, ReconcileReport,
+    canonical_custom_entity_fingerprint, decode_extensions_chunk, detect_stale_bindings,
+    encode_extensions_chunk, purge_unreferenced_tables_by_space_with_extended,
+    reconcile_extensions_on_save_iter, verify_referential_integrity_with_extended, BindingKind,
+    CustomEntityEnvelope, ExtensionRecord, ExtensionStore, IntegrityIssue, OnDeletePolicy,
+    OnTargetModifyPolicy, PurgeReport, ReconcileOptions, ReconcileReport, RefKind, RefStrength,
+    CUSTOM_ENTITY_FLAG_UNBOUNDED,
 };
 use crate::hash::{verify_xxh3_64, xxh3_64};
 use crate::limits::{
@@ -29,7 +31,9 @@ use crate::limits::{
     WorkBudget,
 };
 use crate::schema::{
-    Aabb3, Entity, EntityGeometry, EntityId, EntityKind, ENTITY_FLAG_STALE_ASSOCIATIVITY,
+    canonical_geometry_fingerprint, decode_proxy_geometry, encode_proxy_geometry, Aabb3,
+    AssociativeBinding, Entity, EntityGeometry, EntityId, EntityKind, MLeaderContent,
+    TableCellContent, ViewportClip, ENTITY_FLAG_STALE_ASSOCIATIVITY, ENTITY_TILE_MAGIC,
 };
 pub use crate::semantic_diff::{
     diff_containers_semantic, diff_documents_semantic, diff_sources_semantic, SemanticDiffEntry,
@@ -37,11 +41,12 @@ pub use crate::semantic_diff::{
 };
 use crate::spatial::{
     partition_space_refs_with_context, LayerSummary, PackedRTree, PartitionConfig, SpatialTier,
-    SpatialTile, MAX_LOCAL_TILE_SLOTS,
+    SpatialTile, MAX_LOCAL_TILE_SLOTS, TILE_FLAG_HAS_UNBOUNDED,
 };
 use crate::tables::{
-    BlockDefinition, BlockId, CoreTables, ExtendedTables, Layer, LayerId, Layout, Linetype,
-    LinetypeId, Metadata, SpaceId, StringId, StringPool, TextStyle, TextStyleId,
+    BlockDefinition, BlockId, CoreTables, DimStyleOverrides, ExtendedTables, Layer, LayerId,
+    Layout, Linetype, LinetypeId, Metadata, SpaceId, StringId, StringPool, TextStyle, TextStyleId,
+    DIM_OVR_POST_FIX,
 };
 use crate::writer::{ChunkInput, SnapshotWriteOptions, SnapshotWriter, WriteStats};
 use crate::FormatVersion;
@@ -221,6 +226,7 @@ pub(crate) struct BuiltDocumentChunks {
     pub(crate) extensions_used: Vec<crate::container::ExtensionDecl>,
     pub(crate) extensions_required: Vec<u16>,
     pub(crate) chunks: Vec<BuiltChunk>,
+    pub(crate) required_format_version: FormatVersion,
 }
 
 impl Document {
@@ -233,8 +239,8 @@ impl Document {
     /// Computes the minimum [`FormatVersion`] required to serialize this document losslessly.
     ///
     /// Returns [`FormatVersion::V0_2`] if any extended table, v0.2 entity kind (`13..=19`),
-    /// `ENTITY_FLAG_STALE_ASSOCIATIVITY`, or v0.2 custom-entity flag is present; otherwise
-    /// returns [`FormatVersion::V0_1`].
+    /// `ENTITY_FLAG_STALE_ASSOCIATIVITY`, `CUSTOM_ENTITY_FLAG_UNBOUNDED`, or v0.2 `RefKind`
+    /// (`TableStyle`/`MLeaderStyle`) is present; otherwise returns [`FormatVersion::V0_1`].
     #[must_use]
     pub fn required_format_version(&self) -> FormatVersion {
         if !self.extended_tables.is_empty() {
@@ -250,11 +256,157 @@ impl Document {
             }
         }
         for env in &self.extensions.custom_entities {
-            if (env.flags & 0x0004) != 0 {
+            if (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0
+                || env
+                    .refs
+                    .iter()
+                    .any(|r| matches!(r.kind, RefKind::TableStyle | RefKind::MLeaderStyle))
+            {
+                return FormatVersion::V0_2;
+            }
+        }
+        for rec in &self.extensions.records {
+            if rec
+                .refs
+                .iter()
+                .any(|r| matches!(r.kind, RefKind::TableStyle | RefKind::MLeaderStyle))
+            {
                 return FormatVersion::V0_2;
             }
         }
         FormatVersion::V0_1
+    }
+
+    /// Encodes proxy geometry entities via [`encode_proxy_geometry`], stores the resulting `CTIL`
+    /// payload in `self.blobs` under a deterministic nonzero 60-bit content-addressed `blob_id`,
+    /// and returns `(blob_id, blob_chunk_id(blob_id))` ready for assignment to
+    /// [`CustomEntityEnvelope::proxy_geometry_ref`].
+    pub fn insert_proxy_geometry(&mut self, entities: &[Entity]) -> Result<(u64, u64)> {
+        let ctil_bytes = encode_proxy_geometry(entities)?;
+        let raw_id = xxh3_64(&ctil_bytes) & CHUNK_LOW60_MASK;
+        let blob_id = if raw_id == 0 { 1 } else { raw_id };
+        self.blobs.insert(blob_id, ctil_bytes);
+        Ok((blob_id, blob_chunk_id(blob_id)))
+    }
+
+    /// Reconciles native v0.2 [`AssociativeBinding`] headers on `Dimension`, `Leader`, and
+    /// `MLeader` entities against current live entity/custom-entity fingerprints in-place.
+    ///
+    /// Returns the number of entities whose associativity state was updated.
+    pub fn reconcile_associativity(&mut self, options: ReconcileOptions) -> Result<usize> {
+        let overlay = compute_associativity_overlay(&self.spaces, &self.extensions, options)?;
+        if overlay.is_empty() {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        for entities in self.spaces.values_mut() {
+            for entity in entities.iter_mut() {
+                if let Some(&(add_flags, clear_binding)) = overlay.get(&entity.common.entity_id) {
+                    entity.common.flags |= add_flags;
+                    if clear_binding {
+                        clear_entity_associative(&mut entity.geometry);
+                    }
+                    updated += 1;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Computes tight finite world extents for `space_id` across all finite core entities
+    /// (excluding `Ray`/`XLine`) and finite custom entity envelopes (excluding
+    /// [`CUSTOM_ENTITY_FLAG_UNBOUNDED`]).
+    pub fn finite_drawing_extents(&self, space_id: SpaceId) -> Result<Option<Aabb3>> {
+        self.finite_drawing_extents_filtered(space_id, |_| true)
+    }
+
+    /// Layer-filtered variant of [`Document::finite_drawing_extents`].
+    pub fn finite_drawing_extents_filtered<F>(
+        &self,
+        space_id: SpaceId,
+        layer_visible: F,
+    ) -> Result<Option<Aabb3>>
+    where
+        F: Fn(LayerId) -> bool,
+    {
+        let mut acc: Option<Aabb3> = None;
+        if let Some(entities) = self.spaces.get(&space_id) {
+            for entity in entities {
+                if entity.is_unbounded() || !layer_visible(entity.common.layer_id) {
+                    continue;
+                }
+                let b = entity.aabb_with_context(&self.tables, &self.strings)?;
+                acc = Some(match acc {
+                    Some(cur) => cur.union(&b),
+                    None => b,
+                });
+            }
+        }
+        for env in &self.extensions.custom_entities {
+            if env.space_id != space_id
+                || (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0
+                || !layer_visible(env.layer_id)
+            {
+                continue;
+            }
+            env.aabb.validate()?;
+            acc = Some(match acc {
+                Some(cur) => cur.union(&env.aabb),
+                None => env.aabb,
+            });
+        }
+        Ok(acc)
+    }
+
+    /// Opt-in `V02-D3` helper: removes [`crate::ViewportLayerOverride`] entries whose `layer_id`
+    /// is neither referenced by any non-viewport entity across `self.spaces`, nor by any
+    /// [`CustomEntityEnvelope::layer_id`], nor by any `Hard` `RefKind::Layer` extension ref.
+    ///
+    /// Returns the total number of removed override entries so callers can run
+    /// `doc.prune_unused_viewport_overrides()` prior to `doc.purge()`.
+    pub fn prune_unused_viewport_overrides(&mut self) -> usize {
+        let mut used_layers: BTreeSet<LayerId> = BTreeSet::new();
+        for entities in self.spaces.values() {
+            for entity in entities {
+                if !matches!(entity.geometry, EntityGeometry::Viewport { .. }) {
+                    used_layers.insert(entity.common.layer_id);
+                }
+            }
+        }
+        for env in &self.extensions.custom_entities {
+            used_layers.insert(env.layer_id);
+            for r in &env.refs {
+                if r.strength == RefStrength::Hard && r.kind == RefKind::Layer {
+                    if let Ok(id) = u32::try_from(r.target_id) {
+                        used_layers.insert(LayerId(id));
+                    }
+                }
+            }
+        }
+        for rec in &self.extensions.records {
+            for r in &rec.refs {
+                if r.strength == RefStrength::Hard && r.kind == RefKind::Layer {
+                    if let Ok(id) = u32::try_from(r.target_id) {
+                        used_layers.insert(LayerId(id));
+                    }
+                }
+            }
+        }
+
+        let mut pruned = 0usize;
+        for entities in self.spaces.values_mut() {
+            for entity in entities.iter_mut() {
+                if let EntityGeometry::Viewport {
+                    layer_overrides, ..
+                } = &mut entity.geometry
+                {
+                    let before = layer_overrides.len();
+                    layer_overrides.retain(|ovr| used_layers.contains(&ovr.layer_id));
+                    pruned += before - layer_overrides.len();
+                }
+            }
+        }
+        pruned
     }
 
     /// Collects clones of all live core entities across all spaces in deterministic order.
@@ -267,9 +419,10 @@ impl Document {
         out
     }
 
-    /// Reconciles extension bindings against live core entities and removes any blobs
-    /// that became unreferenced after `CascadeDelete` or `DropExtension`.
+    /// Reconciles extension bindings and native v0.2 associativity against live entities and
+    /// removes any blobs that became unreferenced after `CascadeDelete` or `DropExtension`.
     pub fn reconcile_extensions(&mut self, options: ReconcileOptions) -> Result<ReconcileReport> {
+        let _ = self.reconcile_associativity(options)?;
         let report = reconcile_extensions_on_save_iter(
             self.spaces.values().flat_map(|v| v.iter()),
             &mut self.extensions,
@@ -281,11 +434,17 @@ impl Document {
         Ok(report)
     }
 
-    /// Runs space-aware `PURGE` over [`CoreTables`], seeding core reachability from layout spaces
-    /// rather than unreferenced block definition spaces while retaining all table entries reachable
-    /// from live layout entities or `Hard` references in unknown extensions.
+    /// Runs space-aware `PURGE` over [`CoreTables`] and [`ExtendedTables`], seeding core
+    /// reachability from layout spaces rather than unreferenced block definition spaces while
+    /// retaining all table entries reachable from live layout entities or `Hard` references in
+    /// unknown extensions.
     pub fn purge(&mut self) -> PurgeReport {
-        purge_unreferenced_tables_by_space(&mut self.tables, &self.spaces, &self.extensions)
+        purge_unreferenced_tables_by_space_with_extended(
+            &mut self.tables,
+            &mut self.extended_tables,
+            &self.spaces,
+            &self.extensions,
+        )
     }
 
     /// Encodes this [`Document`] into a canonical deterministic `.cadf` byte vector using
@@ -313,7 +472,15 @@ impl Document {
         reconcile_options: ReconcileOptions,
     ) -> Result<(Vec<u8>, WriteStats)> {
         let built = self.build_canonical_chunks(partition_config, reconcile_options)?;
-        let mut writer = SnapshotWriter::with_options(*options);
+        let effective_version = built
+            .required_format_version
+            .max(options.min_format_version.unwrap_or(FormatVersion::V0_1));
+        let eff_options = SnapshotWriteOptions {
+            generation: options.generation,
+            max_disposable_bytes: options.max_disposable_bytes,
+            min_format_version: Some(effective_version),
+        };
+        let mut writer = SnapshotWriter::with_options(eff_options);
         writer.set_extensions(built.extensions_used, built.extensions_required);
         for chunk in &built.chunks {
             writer.add_chunk(ChunkInput::New {
@@ -357,7 +524,15 @@ impl Document {
         reconcile_options: ReconcileOptions,
     ) -> Result<(Vec<u8>, WriteStats)> {
         let built = self.build_canonical_chunks(partition_config, reconcile_options)?;
-        let mut writer = SnapshotWriter::with_options(*options);
+        let effective_version = built
+            .required_format_version
+            .max(options.min_format_version.unwrap_or(FormatVersion::V0_1));
+        let eff_options = SnapshotWriteOptions {
+            generation: options.generation,
+            max_disposable_bytes: options.max_disposable_bytes,
+            min_format_version: Some(effective_version),
+        };
+        let mut writer = SnapshotWriter::with_options(eff_options);
         writer.set_extensions(built.extensions_used, built.extensions_required);
 
         for chunk in &built.chunks {
@@ -575,6 +750,15 @@ impl Document {
         partition_config: &PartitionConfig,
         reconcile_options: ReconcileOptions,
     ) -> Result<BuiltDocumentChunks> {
+        // Immutable overlay reconciliation for native v0.2 AssociativeBindings (runs whenever
+        // ANY entity has associative.is_some(), independent of extensions.records.is_empty()).
+        let assoc_overlay =
+            compute_associativity_overlay(&self.spaces, &self.extensions, reconcile_options)?;
+        let mut required_format_version = self.required_format_version();
+        if !assoc_overlay.is_empty() {
+            required_format_version = FormatVersion::V0_2;
+        }
+
         let mut reconciled_extensions = self.extensions.clone();
         let dropped_blobs: BTreeSet<u64> = if reconciled_extensions.records.is_empty() {
             BTreeSet::new()
@@ -624,6 +808,19 @@ impl Document {
             dependencies: alloc::vec![CHUNK_ID_STRINGS],
         });
 
+        // 1b. Optional v0.2 ExtendedTables (CXTB) chunk (omitted when empty)
+        if !self.extended_tables.is_empty() {
+            let ext_tables_bytes = self.extended_tables.encode()?;
+            used_ids.insert(CHUNK_ID_EXTENDED_TABLES);
+            chunks.push(BuiltChunk {
+                chunk_id: CHUNK_ID_EXTENDED_TABLES,
+                kind: ChunkKind::ExtendedTables,
+                flags: ChunkFlags::NONE,
+                data: ext_tables_bytes,
+                dependencies: alloc::vec![CHUNK_ID_STRINGS, CHUNK_ID_TABLES],
+            });
+        }
+
         // 2. Extensions chunk (written whenever any extension metadata/envelopes/records exist)
         let has_extensions = !reconciled_extensions.extensions_used.is_empty()
             || !reconciled_extensions.extensions_required.is_empty()
@@ -648,7 +845,32 @@ impl Document {
         }
 
         for space_id in all_spaces {
-            let core_for_space: &[Entity] = self.spaces.get(&space_id).map_or(&[], Vec::as_slice);
+            let raw_core: &[Entity] = self.spaces.get(&space_id).map_or(&[], Vec::as_slice);
+            let overlaid_storage: Vec<Entity>;
+            let core_for_space: &[Entity] = if !assoc_overlay.is_empty()
+                && raw_core
+                    .iter()
+                    .any(|e| assoc_overlay.contains_key(&e.common.entity_id))
+            {
+                overlaid_storage = raw_core
+                    .iter()
+                    .map(|e| {
+                        let mut cloned = e.clone();
+                        if let Some(&(add_flags, clear_binding)) =
+                            assoc_overlay.get(&cloned.common.entity_id)
+                        {
+                            cloned.common.flags |= add_flags;
+                            if clear_binding {
+                                clear_entity_associative(&mut cloned.geometry);
+                            }
+                        }
+                        cloned
+                    })
+                    .collect();
+                &overlaid_storage
+            } else {
+                raw_core
+            };
             let has_custom = reconciled_extensions
                 .custom_entities
                 .iter()
@@ -750,8 +972,135 @@ impl Document {
             extensions_used: reconciled_extensions.extensions_used,
             extensions_required: reconciled_extensions.extensions_required,
             chunks,
+            required_format_version,
         })
     }
+}
+
+fn entity_associative(geometry: &EntityGeometry) -> Option<&AssociativeBinding> {
+    match geometry {
+        EntityGeometry::Dimension { associative, .. }
+        | EntityGeometry::Leader { associative, .. }
+        | EntityGeometry::MLeader { associative, .. } => associative.as_ref(),
+        _ => None,
+    }
+}
+
+fn clear_entity_associative(geometry: &mut EntityGeometry) {
+    match geometry {
+        EntityGeometry::Dimension { associative, .. }
+        | EntityGeometry::Leader { associative, .. }
+        | EntityGeometry::MLeader { associative, .. } => {
+            *associative = None;
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates all native v0.2 [`AssociativeBinding`] headers across `spaces` without mutating
+/// the document. Returns a map `EntityId -> (flags_to_or, clear_binding)`.
+fn compute_associativity_overlay(
+    spaces: &BTreeMap<SpaceId, Vec<Entity>>,
+    extensions: &ExtensionStore,
+    options: ReconcileOptions,
+) -> Result<BTreeMap<EntityId, (u16, bool)>> {
+    let mut needed_ids: BTreeSet<EntityId> = BTreeSet::new();
+    for entities in spaces.values() {
+        for entity in entities {
+            if let Some(binding) = entity_associative(&entity.geometry) {
+                for anchor in &binding.anchors {
+                    needed_ids.insert(anchor.target_id);
+                }
+            }
+        }
+    }
+    if needed_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut live_fps: BTreeMap<EntityId, u64> = BTreeMap::new();
+    for entities in spaces.values() {
+        for entity in entities {
+            if needed_ids.contains(&entity.common.entity_id) {
+                live_fps.insert(
+                    entity.common.entity_id,
+                    canonical_geometry_fingerprint(entity),
+                );
+            }
+        }
+    }
+    for env in &extensions.custom_entities {
+        if needed_ids.contains(&env.entity_id) {
+            live_fps.insert(env.entity_id, canonical_custom_entity_fingerprint(env));
+        }
+    }
+
+    let mut overlay: BTreeMap<EntityId, (u16, bool)> = BTreeMap::new();
+    for entities in spaces.values() {
+        for entity in entities {
+            let Some(binding) = entity_associative(&entity.geometry) else {
+                continue;
+            };
+            let mut any_deleted = false;
+            let mut any_modified = false;
+            for anchor in &binding.anchors {
+                match live_fps.get(&anchor.target_id) {
+                    Some(&fp) if fp != anchor.target_fingerprint => any_modified = true,
+                    Some(_) => {}
+                    None => any_deleted = true,
+                }
+            }
+            if any_deleted {
+                match binding.on_delete {
+                    OnDeletePolicy::RejectDelete => {
+                        return Err(Error::InvalidData(
+                            "entity deletion blocked by RejectDelete associative binding policy",
+                        ));
+                    }
+                    OnDeletePolicy::CascadeDelete => {
+                        overlay.insert(
+                            entity.common.entity_id,
+                            (ENTITY_FLAG_STALE_ASSOCIATIVITY, true),
+                        );
+                    }
+                    OnDeletePolicy::OrphanPreserve => {
+                        overlay.insert(
+                            entity.common.entity_id,
+                            (ENTITY_FLAG_STALE_ASSOCIATIVITY, false),
+                        );
+                    }
+                }
+            } else if any_modified {
+                match binding.on_target_modify {
+                    OnTargetModifyPolicy::PreserveAndFlagStale => {
+                        overlay.insert(
+                            entity.common.entity_id,
+                            (ENTITY_FLAG_STALE_ASSOCIATIVITY, false),
+                        );
+                    }
+                    OnTargetModifyPolicy::DropExtension => {
+                        overlay.insert(
+                            entity.common.entity_id,
+                            (ENTITY_FLAG_STALE_ASSOCIATIVITY, true),
+                        );
+                    }
+                    OnTargetModifyPolicy::LockTargetGeometry => {
+                        if options.override_locked_targets {
+                            overlay.insert(
+                                entity.common.entity_id,
+                                (ENTITY_FLAG_STALE_ASSOCIATIVITY, false),
+                            );
+                        } else {
+                            return Err(Error::InvalidData(
+                                "target geometry modification blocked by LockTargetGeometry associative policy",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(overlay)
 }
 
 fn allocate_prefixed_chunk_id(prefix: u64, key: u64, used_ids: &mut BTreeSet<u64>) -> Result<u64> {
@@ -1184,10 +1533,12 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
     let mut strings: Option<StringPool> = None;
     let mut metadata: Option<Metadata> = None;
     let mut tables: Option<CoreTables> = None;
+    let mut extended_tables: Option<ExtendedTables> = None;
     let mut extensions: Option<ExtensionStore> = None;
     let mut decoded_tiles: BTreeMap<u64, SpatialTile> = BTreeMap::new();
     let mut decoded_rtrees: BTreeMap<u64, PackedRTree> = BTreeMap::new();
     let mut live_blobs: BTreeSet<u64> = BTreeSet::new();
+    let mut blob_raw_by_chunk: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
 
     for entry in &toc.chunks {
         let len_usize = match try_u64_to_usize(entry.compressed_len) {
@@ -1290,11 +1641,30 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                 }
             },
             ChunkKind::ExtendedTables => {
-                if let Err(err) = ExtendedTables::decode(&decoded, &limits, &mut work_budget) {
+                if superblock.version == FormatVersion::V0_1 {
                     report.push_error(
-                        "extended_tables_decode",
-                        format!("chunk {}: {err}", entry.chunk_id),
+                        "v01_version_envelope_violation",
+                        format!(
+                            "chunk {}: ExtendedTables (CXTB) is not permitted in FormatVersion 0.1",
+                            entry.chunk_id
+                        ),
                     );
+                }
+                match ExtendedTables::decode(&decoded, &limits, &mut work_budget) {
+                    Ok(ext_tbl) => {
+                        if extended_tables.replace(ext_tbl).is_some() {
+                            report.push_error(
+                                "duplicate_extended_tables_chunk",
+                                "duplicate ExtendedTables chunk",
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        report.push_error(
+                            "extended_tables_decode",
+                            format!("chunk {}: {err}", entry.chunk_id),
+                        );
+                    }
                 }
             }
             ChunkKind::Extension => {
@@ -1348,8 +1718,9 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                     &BLOB_MAGIC,
                     &decoded,
                 ) {
-                    Ok((blob_id, _)) => {
+                    Ok((blob_id, raw_blob)) => {
                         live_blobs.insert(blob_id);
+                        blob_raw_by_chunk.insert(entry.chunk_id, raw_blob);
                     }
                     Err(err) => {
                         report
@@ -1364,12 +1735,24 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
     // 4. Verify intra-tile monotonic (draw_order, entity_id), tile AABBs, layer summaries, and collect entities
     let mut all_core_entities: Vec<Entity> = Vec::new();
     let mut seen_core_entity_ids: BTreeSet<EntityId> = BTreeSet::new();
+    let mut entity_space_map: BTreeMap<EntityId, SpaceId> = BTreeMap::new();
+    let mut tier0_has_unbounded_core: BTreeMap<SpaceId, bool> = BTreeMap::new();
     let default_tables = CoreTables::default();
+    let default_ext_tables = ExtendedTables::default();
     let default_strings = StringPool::new();
     let verify_tables = tables.as_ref().unwrap_or(&default_tables);
+    let verify_ext_tables = extended_tables.as_ref().unwrap_or(&default_ext_tables);
     let verify_strings = strings.as_ref().unwrap_or(&default_strings);
 
     for (&chunk_id, tile) in &decoded_tiles {
+        if superblock.version == FormatVersion::V0_1
+            && (tile.header.flags & TILE_FLAG_HAS_UNBOUNDED) != 0
+        {
+            report.push_error(
+                "v01_version_envelope_violation",
+                format!("tile chunk {chunk_id} sets TILE_FLAG_HAS_UNBOUNDED in FormatVersion 0.1"),
+            );
+        }
         for pair in tile.entities.windows(2) {
             let a = (pair[0].common.draw_order, pair[0].common.entity_id);
             let b = (pair[1].common.draw_order, pair[1].common.entity_id);
@@ -1385,6 +1768,7 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
             }
         }
 
+        let tile_has_finite_core = tile.entities.iter().any(|e| !e.is_unbounded());
         for entity in &tile.entities {
             if !seen_core_entity_ids.insert(entity.common.entity_id) {
                 report.push_error(
@@ -1395,9 +1779,51 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                     ),
                 );
             }
+            entity_space_map.insert(entity.common.entity_id, tile.header.space_id);
+
+            if superblock.version == FormatVersion::V0_1
+                && (entity.geometry.kind().is_v02()
+                    || (entity.common.flags & ENTITY_FLAG_STALE_ASSOCIATIVITY) != 0)
+            {
+                report.push_error(
+                    "v01_version_envelope_violation",
+                    format!(
+                        "entity {} uses v0.2 kind {:?} or stale-associativity flag in FormatVersion 0.1",
+                        entity.common.entity_id.0,
+                        entity.geometry.kind()
+                    ),
+                );
+            }
+            if (entity.common.flags & ENTITY_FLAG_STALE_ASSOCIATIVITY) != 0 {
+                report.push_warning(
+                    "stale_associativity",
+                    format!(
+                        "entity {} has ENTITY_FLAG_STALE_ASSOCIATIVITY set",
+                        entity.common.entity_id.0
+                    ),
+                );
+            }
+            if entity.is_unbounded() {
+                if tile.header.tier == SpatialTier::LocalHilbert {
+                    report.push_error(
+                        "unbounded_in_tier1",
+                        format!(
+                            "unbounded entity {} ({:?}) placed in Tier 1 tile chunk {chunk_id}",
+                            entity.common.entity_id.0,
+                            entity.geometry.kind()
+                        ),
+                    );
+                } else {
+                    tier0_has_unbounded_core.insert(tile.header.space_id, true);
+                }
+            }
             match entity.aabb_with_context(verify_tables, verify_strings) {
                 Ok(ent_aabb) => {
-                    if !aabb_encloses(&tile.header.aabb, &ent_aabb) {
+                    // For Tier 0 tiles mixing finite entities and unbounded entities, tile.header.aabb
+                    // is the union of finite items only; only check anchor enclosure when no finite
+                    // items exist in the tile.
+                    let check_enclosure = !entity.is_unbounded() || !tile_has_finite_core;
+                    if check_enclosure && !aabb_encloses(&tile.header.aabb, &ent_aabb) {
                         report.push_error(
                             "tile_aabb_mismatch",
                             format!(
@@ -1549,6 +1975,26 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                 check_sid(&mut report, layout.name, "layout.name");
             }
         }
+        if let Some(ext_tbl) = &extended_tables {
+            for ds in &ext_tbl.dim_styles {
+                check_sid(&mut report, ds.name, "dim_style.name");
+                check_sid(&mut report, ds.post_fix, "dim_style.post_fix");
+                check_sid(&mut report, ds.alt_post_fix, "dim_style.alt_post_fix");
+            }
+            for ms in &ext_tbl.mleader_styles {
+                check_sid(&mut report, ms.name, "mleader_style.name");
+            }
+            for ts in &ext_tbl.table_styles {
+                check_sid(&mut report, ts.name, "table_style.name");
+            }
+        }
+        let check_dim_ovr_strings = |report: &mut VerifyReport, overrides: &DimStyleOverrides| {
+            if (overrides.mask & DIM_OVR_POST_FIX) != 0 {
+                if let Some(v) = overrides.values.as_deref() {
+                    check_sid(report, v.post_fix, "dim_style_overrides.post_fix");
+                }
+            }
+        };
         for entity in &all_core_entities {
             match &entity.geometry {
                 EntityGeometry::Hatch { pattern_name, .. } => {
@@ -1559,6 +2005,38 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                 }
                 EntityGeometry::MText { text, .. } => {
                     check_sid(&mut report, *text, "mtext.text");
+                }
+                EntityGeometry::Dimension {
+                    overrides,
+                    text_override,
+                    ..
+                } => {
+                    check_dim_ovr_strings(&mut report, overrides);
+                    if let Some(sid) = text_override {
+                        check_sid(&mut report, *sid, "dimension.text_override");
+                    }
+                }
+                EntityGeometry::Leader { overrides, .. } => {
+                    check_dim_ovr_strings(&mut report, overrides);
+                }
+                EntityGeometry::MLeader { content, .. } => match content {
+                    MLeaderContent::None => {}
+                    MLeaderContent::MText { text, .. } => {
+                        check_sid(&mut report, *text, "mleader.mtext.text");
+                    }
+                    MLeaderContent::Block { attributes, .. } => {
+                        for &(tag, val) in attributes {
+                            check_sid(&mut report, tag, "mleader.block.attr.tag");
+                            check_sid(&mut report, val, "mleader.block.attr.val");
+                        }
+                    }
+                },
+                EntityGeometry::Table { cells, .. } => {
+                    for cell in cells {
+                        if let TableCellContent::Text(sid) = cell.content {
+                            check_sid(&mut report, sid, "table.cell.text");
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1592,7 +2070,35 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
         }
     }
 
+    let mut tier0_has_unbounded_custom: BTreeMap<SpaceId, bool> = BTreeMap::new();
     for env in &ext_store.custom_entities {
+        let env_unbounded = (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0;
+        if env_unbounded {
+            tier0_has_unbounded_custom.insert(env.space_id, true);
+            if superblock.version == FormatVersion::V0_1 {
+                report.push_error(
+                    "v01_version_envelope_violation",
+                    format!(
+                        "CustomEntityEnvelope {} sets CUSTOM_ENTITY_FLAG_UNBOUNDED in FormatVersion 0.1",
+                        env.entity_id.0
+                    ),
+                );
+            }
+        }
+        if superblock.version == FormatVersion::V0_1
+            && env
+                .refs
+                .iter()
+                .any(|r| matches!(r.kind, RefKind::TableStyle | RefKind::MLeaderStyle))
+        {
+            report.push_error(
+                "v01_version_envelope_violation",
+                format!(
+                    "CustomEntityEnvelope {} uses v0.2 RefKind in FormatVersion 0.1",
+                    env.entity_id.0
+                ),
+            );
+        }
         if seen_core_entity_ids.contains(&env.entity_id) {
             report.push_error(
                 "core_custom_entity_id_collision",
@@ -1603,26 +2109,89 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
             );
         }
         if let Some(proxy_chunk_id) = env.proxy_geometry_ref {
-            if !toc_chunk_ids.contains(&proxy_chunk_id) {
+            if !is_blob_chunk_id(proxy_chunk_id) || !toc_chunk_ids.contains(&proxy_chunk_id) {
                 report.push_error(
                     "custom_entity_missing_proxy_chunk",
                     format!(
-                        "CustomEntityEnvelope {} references missing proxy_geometry_ref chunk {}",
+                        "CustomEntityEnvelope {} references missing or non-blob proxy_geometry_ref chunk {}",
                         env.entity_id.0, proxy_chunk_id
                     ),
                 );
+            } else if let Some(raw_proxy) = blob_raw_by_chunk.get(&proxy_chunk_id) {
+                if raw_proxy.starts_with(&ENTITY_TILE_MAGIC) {
+                    match decode_proxy_geometry(raw_proxy, &limits, &mut work_budget) {
+                        Ok(proxy_entities) => {
+                            if let Some(pool) = &strings {
+                                for pe in &proxy_entities {
+                                    match &pe.geometry {
+                                        EntityGeometry::Hatch { pattern_name, .. }
+                                            if pool.get(*pattern_name).is_none() =>
+                                        {
+                                            report.push_error(
+                                                "proxy_geometry_dangling_string_id",
+                                                format!(
+                                                    "proxy chunk {proxy_chunk_id} entity {} references out-of-bounds StringId({})",
+                                                    pe.common.entity_id.0, pattern_name.0
+                                                ),
+                                            );
+                                        }
+                                        EntityGeometry::Text { text, .. }
+                                        | EntityGeometry::MText { text, .. }
+                                            if pool.get(*text).is_none() =>
+                                        {
+                                            report.push_error(
+                                                "proxy_geometry_dangling_string_id",
+                                                format!(
+                                                    "proxy chunk {proxy_chunk_id} entity {} references out-of-bounds StringId({})",
+                                                    pe.common.entity_id.0, text.0
+                                                ),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(tbl) = &tables {
+                                let proxy_issues = verify_referential_integrity_with_extended(
+                                    tbl,
+                                    verify_ext_tables,
+                                    &proxy_entities,
+                                    &ExtensionStore::default(),
+                                    &live_blobs,
+                                    superblock.version,
+                                );
+                                for issue in proxy_issues {
+                                    report.push_error(
+                                        "proxy_geometry_referential_integrity",
+                                        format!(
+                                            "proxy chunk {proxy_chunk_id}: {}",
+                                            format_integrity_issue(&issue)
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            report.push_error(
+                                "proxy_geometry_decode",
+                                format!("proxy chunk {proxy_chunk_id}: {err}"),
+                            );
+                        }
+                    }
+                }
             }
         }
-        let covered_by_rtree = rtree_leaves_by_space
-            .get(&env.space_id)
-            .is_some_and(|leaves| {
-                leaves.iter().any(|(aabb, layers)| {
-                    aabb_encloses(aabb, &env.aabb) && layers.contains(env.layer_id)
-                })
-            });
+        let covered_by_rtree = !env_unbounded
+            && rtree_leaves_by_space
+                .get(&env.space_id)
+                .is_some_and(|leaves| {
+                    leaves.iter().any(|(aabb, layers)| {
+                        aabb_encloses(aabb, &env.aabb) && layers.contains(env.layer_id)
+                    })
+                });
         let covered_by_oversized = oversized_by_space.get(&env.space_id).is_some_and(|tiles| {
             tiles.iter().any(|(aabb, layers)| {
-                aabb_encloses(aabb, &env.aabb) && layers.contains(env.layer_id)
+                (env_unbounded || aabb_encloses(aabb, &env.aabb)) && layers.contains(env.layer_id)
             })
         });
         if !covered_by_rtree && !covered_by_oversized {
@@ -1636,9 +2205,78 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
         }
     }
 
+    if superblock.version == FormatVersion::V0_1 {
+        for rec in &ext_store.records {
+            if rec
+                .refs
+                .iter()
+                .any(|r| matches!(r.kind, RefKind::TableStyle | RefKind::MLeaderStyle))
+            {
+                report.push_error(
+                    "v01_version_envelope_violation",
+                    format!(
+                        "ExtensionRecord {} uses v0.2 RefKind in FormatVersion 0.1",
+                        rec.record_id
+                    ),
+                );
+            }
+        }
+    }
+
+    // Verify TILE_FLAG_HAS_UNBOUNDED consistency on every Tier 0 tile.
+    for (&tile_chunk_id, tile) in &decoded_tiles {
+        if tile.header.tier == SpatialTier::Oversized {
+            let expected_unbounded = tier0_has_unbounded_core
+                .get(&tile.header.space_id)
+                .copied()
+                .unwrap_or(false)
+                || tier0_has_unbounded_custom
+                    .get(&tile.header.space_id)
+                    .copied()
+                    .unwrap_or(false);
+            let actual_unbounded = (tile.header.flags & TILE_FLAG_HAS_UNBOUNDED) != 0;
+            if expected_unbounded != actual_unbounded {
+                report.push_error(
+                    "tile_unbounded_flag_mismatch",
+                    format!(
+                        "Tier 0 tile chunk {tile_chunk_id} (space {}) TILE_FLAG_HAS_UNBOUNDED={actual_unbounded}, expected {expected_unbounded}",
+                        tile.header.space_id.0
+                    ),
+                );
+            }
+        }
+    }
+
+    // Verify ViewportClip::EntityRef targets live in the same space as the Viewport.
+    for entity in &all_core_entities {
+        if let EntityGeometry::Viewport {
+            clip: Some(ViewportClip::EntityRef(target_id)),
+            ..
+        } = &entity.geometry
+        {
+            let vp_space = entity_space_map.get(&entity.common.entity_id).copied();
+            let target_space = entity_space_map.get(target_id).copied();
+            if vp_space.is_some() && target_space.is_some() && vp_space != target_space {
+                report.push_error(
+                    "viewport_clip_cross_space",
+                    format!(
+                        "Viewport {} references clip entity {} in a different space",
+                        entity.common.entity_id.0, target_id.0
+                    ),
+                );
+            }
+        }
+    }
+
     if let Some(tbl) = &tables {
-        let integrity_issues =
-            verify_referential_integrity(tbl, &all_core_entities, &ext_store, &live_blobs);
+        let integrity_issues = verify_referential_integrity_with_extended(
+            tbl,
+            verify_ext_tables,
+            &all_core_entities,
+            &ext_store,
+            &live_blobs,
+            superblock.version,
+        );
         for issue in integrity_issues {
             report.push_error("referential_integrity", format_integrity_issue(&issue));
         }
@@ -1772,6 +2410,42 @@ fn format_integrity_issue(issue: &IntegrityIssue) -> String {
             typed_ref,
         } => format!(
             "ExtensionRecord({record_id}) has dangling Hard ref ({:?}, {})",
+            typed_ref.kind, typed_ref.target_id
+        ),
+        IntegrityIssue::CoreEntityMissingDimStyle {
+            entity_id,
+            dim_style_id,
+        } => format!(
+            "Entity({}) references missing DimStyle({})",
+            entity_id.0, dim_style_id.0
+        ),
+        IntegrityIssue::CoreEntityMissingMLeaderStyle {
+            entity_id,
+            style_id,
+        } => format!(
+            "Entity({}) references missing MLeaderStyle({})",
+            entity_id.0, style_id.0
+        ),
+        IntegrityIssue::CoreEntityMissingTableStyle {
+            entity_id,
+            style_id,
+        } => format!(
+            "Entity({}) references missing TableStyle({})",
+            entity_id.0, style_id.0
+        ),
+        IntegrityIssue::CoreEntityMissingEntityRef {
+            entity_id,
+            target_id,
+        } => format!(
+            "Entity({}) references missing Entity({})",
+            entity_id.0, target_id.0
+        ),
+        IntegrityIssue::ExtendedStyleMissingCoreRef {
+            style_kind,
+            style_id,
+            typed_ref,
+        } => format!(
+            "{style_kind}({style_id}) references missing ({:?}, {})",
             typed_ref.kind, typed_ref.target_id
         ),
     }
@@ -2305,6 +2979,15 @@ pub fn inspect_container<S: ChunkSource>(source: &S, limits: Limits) -> Result<S
         doc.tables.blocks.len(),
         doc.tables.layouts.len()
     );
+    if !doc.extended_tables.is_empty() {
+        let _ = writeln!(
+            out,
+            "extended_tables: dim_styles={} mleader_styles={} table_styles={}",
+            doc.extended_tables.dim_styles.len(),
+            doc.extended_tables.mleader_styles.len(),
+            doc.extended_tables.table_styles.len()
+        );
+    }
     let mut layers: Vec<&Layer> = doc.tables.layers.iter().collect();
     layers.sort_unstable_by_key(|l| l.id);
     for layer in layers {
@@ -2544,6 +3227,29 @@ pub fn diff_containers<S1: ChunkSource, S2: ChunkSource>(
         doc_a.tables.layers.iter().map(|l| (l.id, l)).collect();
     let layers_b: BTreeMap<LayerId, &Layer> =
         doc_b.tables.layers.iter().map(|l| (l.id, l)).collect();
+    if doc_a.extended_tables != doc_b.extended_tables {
+        if doc_a.extended_tables.dim_styles != doc_b.extended_tables.dim_styles {
+            lines.push(format!(
+                "~ extended_tables.dim_styles: {} -> {}",
+                doc_a.extended_tables.dim_styles.len(),
+                doc_b.extended_tables.dim_styles.len()
+            ));
+        }
+        if doc_a.extended_tables.mleader_styles != doc_b.extended_tables.mleader_styles {
+            lines.push(format!(
+                "~ extended_tables.mleader_styles: {} -> {}",
+                doc_a.extended_tables.mleader_styles.len(),
+                doc_b.extended_tables.mleader_styles.len()
+            ));
+        }
+        if doc_a.extended_tables.table_styles != doc_b.extended_tables.table_styles {
+            lines.push(format!(
+                "~ extended_tables.table_styles: {} -> {}",
+                doc_a.extended_tables.table_styles.len(),
+                doc_b.extended_tables.table_styles.len()
+            ));
+        }
+    }
     diff_btree_maps_with_eq(
         &layers_a,
         &layers_b,

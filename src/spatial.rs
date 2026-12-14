@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use crate::error::{Error, Result};
-use crate::extensions::CustomEntityEnvelope;
+use crate::extensions::{CustomEntityEnvelope, CUSTOM_ENTITY_FLAG_UNBOUNDED};
 use crate::hash::xxh3_64;
 use crate::limits::{try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget};
 use crate::schema::{
@@ -25,6 +25,10 @@ pub const RTREE_MAGIC: [u8; 4] = *b"CRTR";
 
 /// Wire schema version for spatial tiles and Packed Hilbert R-trees.
 pub const SPATIAL_SCHEMA_VERSION: u16 = 1;
+
+/// Flag on [`SpatialTileHeader::flags`] (v0.2, byte 7 of `CSPT` header): Tier 0 tile contains
+/// at least one unbounded entity (`Ray`, `XLine`, or `CUSTOM_ENTITY_FLAG_UNBOUNDED` envelope).
+pub const TILE_FLAG_HAS_UNBOUNDED: u8 = 0x01;
 
 /// Default target number of entities per Tier 1 local Hilbert tile.
 pub const DEFAULT_TARGET_TILE_ENTITIES: usize = 2048;
@@ -250,6 +254,8 @@ pub struct SpatialTileHeader {
     pub space_id: SpaceId,
     /// Partition tier (`Oversized` or `LocalHilbert`).
     pub tier: SpatialTier,
+    /// Bitflags stored in `CSPT` header byte 7 (`0` in v0.1; [`TILE_FLAG_HAS_UNBOUNDED`] in v0.2).
+    pub flags: u8,
     /// Number of entities stored in this tile.
     pub entity_count: u32,
     /// World-space 3D axis-aligned bounding box of all entities in this tile.
@@ -283,7 +289,7 @@ impl SpatialTileHeader {
         out.extend_from_slice(&SPATIAL_TILE_MAGIC);
         out.extend_from_slice(&SPATIAL_SCHEMA_VERSION.to_le_bytes());
         out.push(self.tier.to_u8());
-        out.push(0u8); // reserved
+        out.push(self.flags);
         out.extend_from_slice(&self.space_id.0.to_le_bytes());
         out.extend_from_slice(&self.entity_count.to_le_bytes());
         for v in self.aabb.min {
@@ -326,7 +332,7 @@ impl SpatialTileHeader {
             return Err(Error::InvalidData("unsupported spatial tile version"));
         }
         let tier = SpatialTier::from_u8(cursor.read_u8()?)?;
-        let _reserved = cursor.read_u8()?;
+        let flags = cursor.read_u8()?;
         let space_id = SpaceId(cursor.read_u32()?);
         let entity_count = cursor.read_u32()?;
         let min = cursor.read_finite_point3("spatial_tile.aabb.min")?;
@@ -337,6 +343,7 @@ impl SpatialTileHeader {
         Ok(Self {
             space_id,
             tier,
+            flags,
             entity_count,
             aabb,
             rtc_origin,
@@ -524,33 +531,41 @@ fn partition_space_entities_inner(
         });
     }
 
-    // Validate all entities and compute their AABBs and diagonals once.
+    // Separate unbounded entities (Ray/XLine) BEFORE computing diagonals or tile_extent
+    // so they route unconditionally to Tier 0 and never pollute Tier 1 grid bounds.
     let mut items = try_vec_with_capacity::<(Entity, Aabb3, f64)>(entities.len())?;
     let mut diagonals = try_vec_with_capacity::<f64>(entities.len())?;
+    let mut oversized_items: Vec<(Entity, Aabb3)> = Vec::new();
     for entity in entities {
         let aabb = match context {
             Some((tables, strings)) => entity.aabb_with_context(tables, strings)?,
             None => entity.aabb()?,
         };
+        if entity.is_unbounded() {
+            oversized_items.push((entity, aabb));
+            continue;
+        }
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "entity.aabb.diagonal")?;
         diagonals.push(diag);
         items.push((entity, aabb, diag));
     }
 
-    let tile_extent = compute_tile_extent(&items, &mut diagonals, config);
-    let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
-
-    let mut oversized_items: Vec<(Entity, Aabb3)> = Vec::new();
     let mut local_items: Vec<(Entity, Aabb3)> = Vec::new();
-
-    for (entity, aabb, diag) in items {
-        if oversized_threshold > 0.0 && diag > oversized_threshold {
-            oversized_items.push((entity, aabb));
-        } else {
-            local_items.push((entity, aabb));
+    let tile_extent = if items.is_empty() {
+        0.0
+    } else {
+        let te = compute_tile_extent(&items, &mut diagonals, config);
+        let oversized_threshold = config.oversized_diagonal_multiplier * te;
+        for (entity, aabb, diag) in items {
+            if oversized_threshold > 0.0 && diag > oversized_threshold {
+                oversized_items.push((entity, aabb));
+            } else {
+                local_items.push((entity, aabb));
+            }
         }
-    }
+        te
+    };
 
     // Build Tier 0 tile if any oversized entities exist.
     let oversized = if oversized_items.is_empty() {
@@ -596,16 +611,37 @@ fn build_tile(
     // Mandatory intra-tile sort by (draw_order, entity_id) ascending.
     items.sort_unstable_by_key(|(e, _)| (e.common.draw_order, e.common.entity_id));
 
-    let mut aabb = items[0].1;
+    let mut finite_aabb: Option<Aabb3> = None;
+    let mut anchor_aabb: Option<Aabb3> = None;
+    let mut has_unbounded = false;
     let mut layer_summary = LayerSummary::empty();
     let mut entities = try_vec_with_capacity::<Entity>(items.len())?;
 
     for (entity, item_aabb) in items {
-        aabb = aabb.union(&item_aabb);
+        if entity.is_unbounded() {
+            has_unbounded = true;
+            anchor_aabb = Some(match anchor_aabb {
+                Some(acc) => acc.union(&item_aabb),
+                None => item_aabb,
+            });
+        } else {
+            finite_aabb = Some(match finite_aabb {
+                Some(acc) => acc.union(&item_aabb),
+                None => item_aabb,
+            });
+        }
         layer_summary.insert(entity.common.layer_id);
         entities.push(entity);
     }
 
+    let aabb = finite_aabb
+        .or(anchor_aabb)
+        .ok_or(Error::InvalidData("empty spatial tile"))?;
+    let flags = if has_unbounded {
+        TILE_FLAG_HAS_UNBOUNDED
+    } else {
+        0
+    };
     let rtc_origin = aabb.centroid();
     validate_finite_point3(rtc_origin, "spatial_tile.rtc_origin")?;
     let entity_count = u32::try_from(entities.len())
@@ -616,6 +652,7 @@ fn build_tile(
         header: SpatialTileHeader {
             space_id,
             tier,
+            flags,
             entity_count,
             aabb,
             rtc_origin,
@@ -696,6 +733,13 @@ impl CombinedItem {
             Self::Custom(c) => c.layer_id,
         }
     }
+
+    const fn is_unbounded(&self) -> bool {
+        match self {
+            Self::Core(e) => e.is_unbounded(),
+            Self::Custom(c) => (c.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0,
+        }
+    }
 }
 
 /// Partitions a space's live core [`Entity`] items together with live [`CustomEntityEnvelope`]s
@@ -764,12 +808,17 @@ fn partition_space_with_custom_entities_inner(
 
     let mut items = try_vec_with_capacity::<(CombinedItem, Aabb3, f64)>(total_len)?;
     let mut diagonals = try_vec_with_capacity::<f64>(total_len)?;
+    let mut oversized_items: Vec<(CombinedItem, Aabb3)> = Vec::new();
 
     for entity in entities {
         let aabb = match context {
             Some((tables, strings)) => entity.aabb_with_context(tables, strings)?,
             None => entity.aabb()?,
         };
+        if entity.is_unbounded() {
+            oversized_items.push((CombinedItem::Core(entity), aabb));
+            continue;
+        }
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "entity.aabb.diagonal")?;
         diagonals.push(diag);
@@ -778,25 +827,31 @@ fn partition_space_with_custom_entities_inner(
     for env in matching_custom {
         env.validate()?;
         let aabb = env.aabb;
+        if (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0 {
+            oversized_items.push((CombinedItem::Custom(env), aabb));
+            continue;
+        }
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "custom_entity.aabb.diagonal")?;
         diagonals.push(diag);
         items.push((CombinedItem::Custom(env), aabb, diag));
     }
 
-    let tile_extent = compute_tile_extent(&items, &mut diagonals, config);
-    let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
-
-    let mut oversized_items: Vec<(CombinedItem, Aabb3)> = Vec::new();
     let mut local_items: Vec<(CombinedItem, Aabb3)> = Vec::new();
-
-    for (item, aabb, diag) in items {
-        if oversized_threshold > 0.0 && diag > oversized_threshold {
-            oversized_items.push((item, aabb));
-        } else {
-            local_items.push((item, aabb));
+    let tile_extent = if items.is_empty() {
+        0.0
+    } else {
+        let te = compute_tile_extent(&items, &mut diagonals, config);
+        let oversized_threshold = config.oversized_diagonal_multiplier * te;
+        for (item, aabb, diag) in items {
+            if oversized_threshold > 0.0 && diag > oversized_threshold {
+                oversized_items.push((item, aabb));
+            } else {
+                local_items.push((item, aabb));
+            }
         }
-    }
+        te
+    };
 
     let oversized = if oversized_items.is_empty() {
         None
@@ -839,13 +894,26 @@ fn build_combined_tile(
 ) -> Result<CombinedSpatialTile> {
     items.sort_unstable_by_key(|(item, _)| (item.draw_order(), item.entity_id()));
 
-    let mut aabb = items[0].1;
+    let mut finite_aabb: Option<Aabb3> = None;
+    let mut anchor_aabb: Option<Aabb3> = None;
+    let mut has_unbounded = false;
     let mut layer_summary = LayerSummary::empty();
     let mut entities = Vec::new();
     let mut custom_entities = Vec::new();
 
     for (item, item_aabb) in items {
-        aabb = aabb.union(&item_aabb);
+        if item.is_unbounded() {
+            has_unbounded = true;
+            anchor_aabb = Some(match anchor_aabb {
+                Some(acc) => acc.union(&item_aabb),
+                None => item_aabb,
+            });
+        } else {
+            finite_aabb = Some(match finite_aabb {
+                Some(acc) => acc.union(&item_aabb),
+                None => item_aabb,
+            });
+        }
         layer_summary.insert(item.layer_id());
         match item {
             CombinedItem::Core(e) => entities.push(e),
@@ -853,6 +921,14 @@ fn build_combined_tile(
         }
     }
 
+    let aabb = finite_aabb
+        .or(anchor_aabb)
+        .ok_or(Error::InvalidData("empty spatial tile"))?;
+    let flags = if has_unbounded {
+        TILE_FLAG_HAS_UNBOUNDED
+    } else {
+        0
+    };
     let rtc_origin = aabb.centroid();
     validate_finite_point3(rtc_origin, "spatial_tile.rtc_origin")?;
     let total_count = entities
@@ -867,6 +943,7 @@ fn build_combined_tile(
         header: SpatialTileHeader {
             space_id,
             tier,
+            flags,
             entity_count,
             aabb,
             rtc_origin,
@@ -931,6 +1008,13 @@ impl CombinedItemRef<'_> {
             Self::Custom(c) => c.layer_id,
         }
     }
+
+    const fn is_unbounded(&self) -> bool {
+        match self {
+            Self::Core(e) => e.is_unbounded(),
+            Self::Custom(c) => (c.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0,
+        }
+    }
 }
 
 pub(crate) fn partition_space_refs_with_context<'a>(
@@ -964,9 +1048,14 @@ pub(crate) fn partition_space_refs_with_context<'a>(
 
     let mut items = try_vec_with_capacity::<(CombinedItemRef<'a>, Aabb3, f64)>(total_len)?;
     let mut diagonals = try_vec_with_capacity::<f64>(total_len)?;
+    let mut oversized_items: Vec<(CombinedItemRef<'a>, Aabb3)> = Vec::new();
 
     for entity in entities {
         let aabb = entity.aabb_with_context(tables, strings)?;
+        if entity.is_unbounded() {
+            oversized_items.push((CombinedItemRef::Core(entity), aabb));
+            continue;
+        }
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "entity.aabb.diagonal")?;
         diagonals.push(diag);
@@ -978,25 +1067,31 @@ pub(crate) fn partition_space_refs_with_context<'a>(
     {
         env.validate()?;
         let aabb = env.aabb;
+        if (env.flags & CUSTOM_ENTITY_FLAG_UNBOUNDED) != 0 {
+            oversized_items.push((CombinedItemRef::Custom(env), aabb));
+            continue;
+        }
         let diag = aabb.diagonal();
         validate_finite_f64(diag, "custom_entity.aabb.diagonal")?;
         diagonals.push(diag);
         items.push((CombinedItemRef::Custom(env), aabb, diag));
     }
 
-    let tile_extent = compute_tile_extent(&items, &mut diagonals, config);
-    let oversized_threshold = config.oversized_diagonal_multiplier * tile_extent;
-
-    let mut oversized_items: Vec<(CombinedItemRef<'a>, Aabb3)> = Vec::new();
     let mut local_items: Vec<(CombinedItemRef<'a>, Aabb3)> = Vec::new();
-
-    for (item, aabb, diag) in items {
-        if oversized_threshold > 0.0 && diag > oversized_threshold {
-            oversized_items.push((item, aabb));
-        } else {
-            local_items.push((item, aabb));
+    let tile_extent = if items.is_empty() {
+        0.0
+    } else {
+        let te = compute_tile_extent(&items, &mut diagonals, config);
+        let oversized_threshold = config.oversized_diagonal_multiplier * te;
+        for (item, aabb, diag) in items {
+            if oversized_threshold > 0.0 && diag > oversized_threshold {
+                oversized_items.push((item, aabb));
+            } else {
+                local_items.push((item, aabb));
+            }
         }
-    }
+        te
+    };
 
     let oversized = if oversized_items.is_empty() {
         None
@@ -1042,18 +1137,39 @@ fn build_combined_tile_ref<'a>(
 ) -> Result<CombinedSpatialTileRef<'a>> {
     items.sort_unstable_by_key(|(item, _)| (item.draw_order(), item.entity_id()));
 
-    let mut aabb = items[0].1;
+    let mut finite_aabb: Option<Aabb3> = None;
+    let mut anchor_aabb: Option<Aabb3> = None;
+    let mut has_unbounded = false;
     let mut layer_summary = LayerSummary::empty();
     let mut entities = try_vec_with_capacity::<&'a Entity>(items.len())?;
 
     for (item, item_aabb) in items {
-        aabb = aabb.union(&item_aabb);
+        if item.is_unbounded() {
+            has_unbounded = true;
+            anchor_aabb = Some(match anchor_aabb {
+                Some(acc) => acc.union(&item_aabb),
+                None => item_aabb,
+            });
+        } else {
+            finite_aabb = Some(match finite_aabb {
+                Some(acc) => acc.union(&item_aabb),
+                None => item_aabb,
+            });
+        }
         layer_summary.insert(item.layer_id());
         if let CombinedItemRef::Core(e) = item {
             entities.push(e);
         }
     }
 
+    let aabb = finite_aabb
+        .or(anchor_aabb)
+        .ok_or(Error::InvalidData("empty spatial tile"))?;
+    let flags = if has_unbounded {
+        TILE_FLAG_HAS_UNBOUNDED
+    } else {
+        0
+    };
     let rtc_origin = aabb.centroid();
     validate_finite_point3(rtc_origin, "spatial_tile.rtc_origin")?;
     let entity_count = u32::try_from(entities.len())
@@ -1064,6 +1180,7 @@ fn build_combined_tile_ref<'a>(
         header: SpatialTileHeader {
             space_id,
             tier,
+            flags,
             entity_count,
             aabb,
             rtc_origin,
