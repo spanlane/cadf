@@ -321,6 +321,13 @@ pub unsafe extern "C" fn cadf_space_reader_next_batch(
                 EntityGeometry::Text { .. } => n_tx += 1,
                 EntityGeometry::MText { .. } => n_mt += 1,
                 EntityGeometry::BlockInsert { .. } => n_bi += 1,
+                EntityGeometry::Dimension { .. }
+                | EntityGeometry::Viewport { .. }
+                | EntityGeometry::Ray { .. }
+                | EntityGeometry::XLine { .. }
+                | EntityGeometry::Leader { .. }
+                | EntityGeometry::MLeader { .. }
+                | EntityGeometry::Table { .. } => {}
             }
         }
 
@@ -697,6 +704,13 @@ pub unsafe extern "C" fn cadf_space_reader_next_batch(
                     backing.bi_has_ext.push(extrusion.is_some());
                     backing.bi_ext.push(extrusion.unwrap_or([0.0, 0.0, 1.0]));
                 }
+                EntityGeometry::Dimension { .. }
+                | EntityGeometry::Viewport { .. }
+                | EntityGeometry::Ray { .. }
+                | EntityGeometry::XLine { .. }
+                | EntityGeometry::Leader { .. }
+                | EntityGeometry::MLeader { .. }
+                | EntityGeometry::Table { .. } => {}
             }
         }
 

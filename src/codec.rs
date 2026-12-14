@@ -23,7 +23,7 @@ use crate::limits::{
     WorkBudget,
 };
 #[cfg(feature = "codec-pco")]
-use crate::schema::{ENTITY_TILE_MAGIC, ENTITY_TILE_VERSION};
+use crate::schema::{ENTITY_TILE_MAGIC, ENTITY_TILE_VERSION_V1, ENTITY_TILE_VERSION_V2};
 #[cfg(feature = "codec-pco")]
 use crate::spatial::{SPATIAL_SCHEMA_VERSION, SPATIAL_TILE_MAGIC};
 
@@ -730,7 +730,7 @@ fn parse_spatial_tile_soa(raw: &[u8]) -> Result<ParsedSpatialTileSoA<'_>> {
         return Err(Error::InvalidData("missing CTIL entity tile magic"));
     }
     let ctil_version = cursor.read_u16()?;
-    if ctil_version != ENTITY_TILE_VERSION {
+    if ctil_version != ENTITY_TILE_VERSION_V1 && ctil_version != ENTITY_TILE_VERSION_V2 {
         return Err(Error::InvalidData("unsupported CTIL entity tile version"));
     }
     let _ctil_reserved = cursor.read_u16()?;

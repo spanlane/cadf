@@ -128,9 +128,31 @@ impl SuperblockSlot {
         flags: SuperblockFlags,
         prev_toc_offset: u64,
     ) -> Self {
+        Self::with_version(
+            FormatVersion::CURRENT,
+            generation,
+            toc_offset,
+            toc_len,
+            toc_checksum,
+            flags,
+            prev_toc_offset,
+        )
+    }
+
+    /// Creates a new [`SuperblockSlot`] populated with [`MAGIC`] and an explicit [`FormatVersion`].
+    #[must_use]
+    pub const fn with_version(
+        version: FormatVersion,
+        generation: u64,
+        toc_offset: u64,
+        toc_len: u64,
+        toc_checksum: u64,
+        flags: SuperblockFlags,
+        prev_toc_offset: u64,
+    ) -> Self {
         Self {
             magic: MAGIC,
-            version: FormatVersion::CURRENT,
+            version,
             generation,
             toc_offset,
             toc_len,
@@ -403,6 +425,8 @@ pub enum ChunkKind {
     Blob,
     /// Disposable cache chunk such as thumbnails or previews (`8`).
     DisposableCache,
+    /// v0.2 extended style tables chunk (`9`, `CXTB`).
+    ExtendedTables,
     /// Tail Table of Contents chunk (`0xFFFF`).
     Toc,
     /// Forward-compatible unknown chunk kind.
@@ -422,6 +446,7 @@ impl ChunkKind {
             Self::Extension => 6,
             Self::Blob => 7,
             Self::DisposableCache => 8,
+            Self::ExtendedTables => 9,
             Self::Toc => 0xFFFF,
             Self::Unknown(v) => v,
         }
@@ -439,6 +464,7 @@ impl ChunkKind {
             6 => Self::Extension,
             7 => Self::Blob,
             8 => Self::DisposableCache,
+            9 => Self::ExtendedTables,
             0xFFFF => Self::Toc,
             other => Self::Unknown(other),
         }

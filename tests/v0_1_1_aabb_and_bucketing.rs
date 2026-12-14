@@ -512,6 +512,7 @@ fn stable_hilbert_bucketing_reuses_untouched_spatial_tiles_on_insert_and_delete(
             &SnapshotWriteOptions {
                 generation: 2,
                 max_disposable_bytes: None,
+                min_format_version: None,
             },
             &cfg,
             ReconcileOptions::default(),
@@ -557,6 +558,7 @@ fn stable_hilbert_bucketing_reuses_untouched_spatial_tiles_on_insert_and_delete(
             &SnapshotWriteOptions {
                 generation: 2,
                 max_disposable_bytes: None,
+                min_format_version: None,
             },
             &cfg,
             ReconcileOptions::default(),

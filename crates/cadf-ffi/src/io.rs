@@ -109,6 +109,7 @@ unsafe fn parse_save_options<'a>(
         max_disposable_bytes: opts
             .has_max_disposable_bytes
             .then_some(opts.max_disposable_bytes),
+        min_format_version: None,
     };
     let cancel = if opts.cancel_token.is_null() {
         None

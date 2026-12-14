@@ -141,6 +141,21 @@ impl<S: ChunkSource> IndexedReader<S> {
                         decode_extensions_chunk(&payload, &active_limits, &mut decode_budget)?;
                     saw_extensions = true;
                 }
+                ChunkKind::ExtendedTables => {
+                    let payload = container.read_decoded_chunk(entry.chunk_id)?;
+                    source_provenance.insert(
+                        entry.chunk_id,
+                        ChunkProvenance {
+                            entry: entry.clone(),
+                            uncompressed_hash: xxh3_64(&payload),
+                        },
+                    );
+                    let _ = crate::tables::ExtendedTables::decode(
+                        &payload,
+                        &active_limits,
+                        &mut decode_budget,
+                    )?;
+                }
                 ChunkKind::SpatialIndex => {
                     let space_id = space_id_from_spatial_index_chunk_id(entry.chunk_id).ok_or(
                         Error::InvalidData("SpatialIndex chunk_id does not encode a valid SpaceId"),

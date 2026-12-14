@@ -35,6 +35,7 @@ use crate::limits::{checked_add_u64, try_vec_with_capacity, Limits};
 use crate::safe_write::{safe_write, sync_file_durable, SafeWriteOptions};
 use crate::spatial::PartitionConfig;
 use crate::writer::{ChunkInput, SnapshotWriteOptions, SnapshotWriter};
+use crate::FormatVersion;
 
 /// Default maximum dead-byte percentage of container payload before triggering auto-compaction.
 pub const DEFAULT_MAX_DEAD_RATIO_PERCENT: u8 = 25;
@@ -583,7 +584,14 @@ pub(crate) fn save_document_impl(
     } else {
         0u64
     };
-    let new_slot = SuperblockSlot::new(
+    let effective_version = active_sb.version.max(doc.required_format_version()).max(
+        options
+            .snapshot_options
+            .min_format_version
+            .unwrap_or(FormatVersion::V0_1),
+    );
+    let new_slot = SuperblockSlot::with_version(
+        effective_version,
         next_generation,
         toc_offset,
         toc_len,
@@ -655,9 +663,16 @@ fn write_initial_compact(
     chunk_hashes: &BTreeMap<u64, u64>,
 ) -> Result<AppendWriteStats> {
     let generation = options.snapshot_options.generation.max(1);
+    let effective_version = doc.required_format_version().max(
+        options
+            .snapshot_options
+            .min_format_version
+            .unwrap_or(FormatVersion::V0_1),
+    );
     let snap_opts = SnapshotWriteOptions {
         generation,
         max_disposable_bytes: options.snapshot_options.max_disposable_bytes,
+        min_format_version: Some(effective_version),
     };
     let mut writer = SnapshotWriter::with_options(snap_opts);
     writer.set_extensions(
@@ -733,9 +748,16 @@ fn compact_existing_file(
         None => options.snapshot_options.generation.max(1),
     };
 
+    let effective_version = doc.required_format_version().max(
+        options
+            .snapshot_options
+            .min_format_version
+            .unwrap_or(FormatVersion::V0_1),
+    );
     let snap_opts = SnapshotWriteOptions {
         generation: next_generation,
         max_disposable_bytes: options.snapshot_options.max_disposable_bytes,
+        min_format_version: Some(effective_version),
     };
     let mut writer = SnapshotWriter::with_options(snap_opts);
     writer.set_extensions(

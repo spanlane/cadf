@@ -19,6 +19,9 @@ use crate::container::{
 use crate::error::{Error, Result};
 use crate::hash::{verify_xxh3_64, xxh3_64};
 use crate::limits::{try_alloc_zeroed_bytes, try_u64_to_usize, try_vec_with_capacity};
+use crate::schema::{ENTITY_TILE_MAGIC, ENTITY_TILE_VERSION_V2};
+use crate::spatial::SPATIAL_TILE_MAGIC;
+use crate::FormatVersion;
 
 /// Input descriptor for a single chunk passed to [`SnapshotWriter`].
 pub enum ChunkInput<'a> {
@@ -92,6 +95,12 @@ pub struct SnapshotWriteOptions {
     /// When set, disposable chunks whose compressed length would push cumulative disposable
     /// bytes above this cap are omitted cleanly rather than failing the save.
     pub max_disposable_bytes: Option<u64>,
+    /// Optional minimum [`FormatVersion`] floor for the emitted superblock header.
+    ///
+    /// When `None`, [`SnapshotWriter`] defaults to [`FormatVersion::V0_1`] and automatically
+    /// upgrades to [`FormatVersion::V0_2`] when any v0.2 chunk (`ChunkKind::ExtendedTables`),
+    /// `CTIL v2` tile, or unbounded tile flag is present.
+    pub min_format_version: Option<FormatVersion>,
 }
 
 impl Default for SnapshotWriteOptions {
@@ -99,6 +108,7 @@ impl Default for SnapshotWriteOptions {
         Self {
             generation: 1,
             max_disposable_bytes: None,
+            min_format_version: None,
         }
     }
 }
@@ -128,6 +138,7 @@ impl<'a> SnapshotWriter<'a> {
             options: SnapshotWriteOptions {
                 generation: 1,
                 max_disposable_bytes: None,
+                min_format_version: None,
             },
         }
     }
@@ -185,6 +196,34 @@ impl<'a> SnapshotWriter<'a> {
         order.sort_unstable_by_key(|&idx| {
             self.chunks.get(idx).map_or(u64::MAX, ChunkInput::chunk_id)
         });
+
+        let mut effective_version = self
+            .options
+            .min_format_version
+            .unwrap_or(FormatVersion::V0_1);
+        for chunk in &self.chunks {
+            match chunk {
+                ChunkInput::New {
+                    kind: ChunkKind::ExtendedTables,
+                    ..
+                } => {
+                    effective_version = effective_version.max(FormatVersion::V0_2);
+                }
+                ChunkInput::ReuseRaw { entry, .. } | ChunkInput::ReuseFromSource { entry, .. }
+                    if entry.kind == ChunkKind::ExtendedTables =>
+                {
+                    effective_version = effective_version.max(FormatVersion::V0_2);
+                }
+                ChunkInput::New {
+                    kind: ChunkKind::SpatialTile,
+                    data,
+                    ..
+                } if spatial_tile_requires_v02(data) => {
+                    effective_version = effective_version.max(FormatVersion::V0_2);
+                }
+                _ => {}
+            }
+        }
 
         let mut prepared = try_vec_with_capacity::<PreparedChunk<'a>>(order.len())?;
         for idx in order {
@@ -266,7 +305,8 @@ impl<'a> SnapshotWriter<'a> {
             })?;
         out.extend_from_slice(&toc_bytes);
 
-        let slot_a = SuperblockSlot::new(
+        let slot_a = SuperblockSlot::with_version(
+            effective_version,
             self.options.generation,
             toc_offset,
             toc_len,
@@ -294,6 +334,39 @@ impl<'a> SnapshotWriter<'a> {
         crate::safe_write::safe_write(path, &bytes, safe_options)?;
         Ok(stats)
     }
+}
+
+/// Inspects an uncompressed `CSPT` spatial tile payload to detect whether it requires v0.2
+/// (`TILE_FLAG_HAS_UNBOUNDED` in header byte 7 or an embedded `CTIL v2` entity payload).
+fn spatial_tile_requires_v02(raw: &[u8]) -> bool {
+    // 4 (magic) + 2 (version) + 114 (fixed header: tier, flags, space_id, count, aabb, rtc, mask) + 4 (overflow_count)
+    if raw.len() < 124 || raw.get(0..4) != Some(&SPATIAL_TILE_MAGIC[..]) {
+        return false;
+    }
+    // Byte 7 is SpatialTileHeader.flags (bit 0 = TILE_FLAG_HAS_UNBOUNDED).
+    if (raw[7] & 0x01) != 0 {
+        return true;
+    }
+    let Some(ovf_bytes) = raw.get(120..124) else {
+        return false;
+    };
+    let ovf_count =
+        u32::from_le_bytes([ovf_bytes[0], ovf_bytes[1], ovf_bytes[2], ovf_bytes[3]]) as usize;
+    let Some(ovf_len) = ovf_count.checked_mul(4) else {
+        return false;
+    };
+    // Skip overflow array + 4-byte body_len to reach CTIL header
+    let Some(ctil_off) = 124usize.checked_add(ovf_len).and_then(|v| v.checked_add(4)) else {
+        return false;
+    };
+    let Some(ctil_hdr) = raw.get(ctil_off..ctil_off.saturating_add(6)) else {
+        return false;
+    };
+    if ctil_hdr.len() < 6 || ctil_hdr[0..4] != ENTITY_TILE_MAGIC[..] {
+        return false;
+    }
+    let ctil_version = u16::from_le_bytes([ctil_hdr[4], ctil_hdr[5]]);
+    ctil_version >= ENTITY_TILE_VERSION_V2
 }
 
 enum PreparedPayload<'a> {
@@ -589,6 +662,7 @@ mod tests {
         let mut writer = SnapshotWriter::with_options(SnapshotWriteOptions {
             generation: 1,
             max_disposable_bytes: Some(16),
+            min_format_version: None,
         });
         writer
             .add_chunk(ChunkInput::New {

@@ -72,6 +72,7 @@ pub mod extensions;
 pub mod hash;
 pub mod indexed;
 pub mod limits;
+pub mod math;
 #[cfg(feature = "std")]
 pub mod safe_write;
 pub mod schema;
@@ -106,12 +107,14 @@ pub use container::{
     COMMIT_FOOTER_VERSION, SUPERBLOCK_SLOT_LEN, SUPERBLOCK_TOTAL_LEN, TOC_MAGIC, TOC_VERSION,
 };
 pub use document::{
-    diff_containers, diff_containers_semantic, diff_documents_semantic, diff_sources_semantic,
-    doctor_container, inspect_container, local_tile_chunk_id, oversized_tile_chunk_id,
+    blob_chunk_id, blob_id_from_chunk_id, diff_containers, diff_containers_semantic,
+    diff_documents_semantic, diff_sources_semantic, disposable_cache_chunk_id, doctor_container,
+    inspect_container, is_blob_chunk_id, local_tile_chunk_id, oversized_tile_chunk_id,
     spatial_index_chunk_id, verify_container, ActiveSlot, ChunkProvenance, DiffReport,
     DoctorReport, Document, IssueSeverity, SemanticDiffEntry, SemanticDiffOptions,
-    SemanticDiffReport, SlotHealth, VerifyIssue, VerifyReport, CHUNK_ID_EXTENSIONS,
-    CHUNK_ID_METADATA, CHUNK_ID_STRINGS, CHUNK_ID_TABLES,
+    SemanticDiffReport, SlotHealth, VerifyIssue, VerifyReport, BLOB_CHUNK_PREFIX,
+    CHUNK_ID_EXTENDED_TABLES, CHUNK_ID_EXTENSIONS, CHUNK_ID_METADATA, CHUNK_ID_STRINGS,
+    CHUNK_ID_TABLES, CHUNK_LOW60_MASK, CHUNK_PREFIX_MASK, DISPOSABLE_CHUNK_PREFIX,
 };
 pub use error::{Error, Result};
 pub use extensions::{
@@ -130,13 +133,24 @@ pub use limits::{
     checked_add_u64, checked_mul_bounded, checked_mul_usize, try_alloc_zeroed_bytes,
     try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget,
 };
+pub use math::{
+    arbitrary_axis_basis, normalize_unit_extrusion, ocs_to_wcs, validate_rigid_2d_matrix,
+    wcs_to_ocs, OcsBasis, AAA_THRESHOLD, DEFAULT_NORMAL_EPS, RIGID_2D_EPS,
+};
 #[cfg(feature = "std")]
 pub use safe_write::{safe_write, CancelToken, CrashPoint, SafeWriteOptions};
 pub use schema::{
-    canonical_geometry_fingerprint, decode_tile_entities, encode_tile_entities, Aabb3, CommonProps,
-    Entity, EntityGeometry, EntityId, EntityKind, HatchLoop, IdGenerator, DEFAULT_EXTRUSION_NORMAL,
-    ENTITY_FLAG_BY_BLOCK, ENTITY_FLAG_BY_LAYER, ENTITY_FLAG_VISIBLE, ENTITY_TILE_MAGIC,
-    ENTITY_TILE_VERSION, MAX_SPLINE_DEGREE,
+    canonical_geometry_fingerprint, decode_proxy_geometry, decode_tile_entities,
+    encode_proxy_geometry, encode_tile_entities, Aabb3, AssociativeAnchor, AssociativeBinding,
+    CommonProps, DimensionKind, Entity, EntityGeometry, EntityId, EntityKind, HatchLoop,
+    IdGenerator, MLeaderCluster, MLeaderContent, MLeaderLine, SpatialBounds, SubElementRef,
+    TableCell, TableCellContent, TableCellMerge, ViewportClip, ViewportLayerOverride,
+    DEFAULT_EXTRUSION_NORMAL, ENTITY_FLAG_BY_BLOCK, ENTITY_FLAG_BY_LAYER,
+    ENTITY_FLAG_STALE_ASSOCIATIVITY, ENTITY_FLAG_VISIBLE, ENTITY_TILE_MAGIC, ENTITY_TILE_VERSION,
+    ENTITY_TILE_VERSION_V1, ENTITY_TILE_VERSION_V2, MAX_SPLINE_DEGREE, MAX_TABLE_CELLS,
+    VIEWPORT_FLAG_BACK_CLIP, VIEWPORT_FLAG_FRONT_CLIP, VIEWPORT_FLAG_LOCKED,
+    VIEWPORT_FLAG_NON_RECT_CLIP, VIEWPORT_FLAG_ON, VIEWPORT_FLAG_PERSPECTIVE,
+    VIEWPORT_FLAG_UCS_FOLLOW,
 };
 pub use spatial::{
     merge_visible_tiles, partition_space_entities, partition_space_entities_with_context,
@@ -148,9 +162,21 @@ pub use spatial::{
     SPATIAL_TILE_MAGIC,
 };
 pub use tables::{
-    BlockDefinition, BlockId, Color, CoreTables, Layer, LayerFlags, LayerId, Layout, LayoutKind,
-    Linetype, LinetypeId, Metadata, SpaceId, StringId, StringPool, TextStyle, TextStyleId, Units,
-    METADATA_MAGIC, STRINGS_MAGIC, TABLES_MAGIC, TABLE_CHUNK_VERSION,
+    BlockDefinition, BlockId, Color, CoreTables, DimStyle, DimStyleId, DimStyleOverrideValues,
+    DimStyleOverrides, ExtendedTables, Layer, LayerFlags, LayerId, Layout, LayoutKind, Linetype,
+    LinetypeId, MLeaderStyle, MLeaderStyleId, Metadata, SpaceId, StringId, StringPool, TableStyle,
+    TableStyleId, TextStyle, TextStyleId, Units, DIM_OVR_ANGULAR_PRECISION,
+    DIM_OVR_ANGULAR_UNIT_FORMAT, DIM_OVR_ANGULAR_ZERO_SUPPRESSION, DIM_OVR_ARROW_BLOCK_1,
+    DIM_OVR_ARROW_BLOCK_2, DIM_OVR_ARROW_SIZE, DIM_OVR_CENTER_MARK_SIZE, DIM_OVR_DECIMAL_SEPARATOR,
+    DIM_OVR_DIM_LINETYPE_ID, DIM_OVR_DIM_LINE_COLOR, DIM_OVR_DIM_LINE_WEIGHT,
+    DIM_OVR_EXT1_LINETYPE_ID, DIM_OVR_EXT2_LINETYPE_ID, DIM_OVR_EXT_LINE_COLOR,
+    DIM_OVR_EXT_LINE_EXTEND, DIM_OVR_EXT_LINE_OFFSET, DIM_OVR_EXT_LINE_WEIGHT,
+    DIM_OVR_LINEAR_PRECISION, DIM_OVR_LINEAR_SCALE, DIM_OVR_LINEAR_UNIT_FORMAT, DIM_OVR_POST_FIX,
+    DIM_OVR_SCALE_FACTOR, DIM_OVR_SUPPRESS_FLAGS, DIM_OVR_TEXT_ALIGNMENT_FLAGS, DIM_OVR_TEXT_COLOR,
+    DIM_OVR_TEXT_GAP, DIM_OVR_TEXT_HEIGHT, DIM_OVR_TEXT_HORIZONTAL_POS, DIM_OVR_TEXT_STYLE_ID,
+    DIM_OVR_TEXT_VERTICAL_POS, DIM_OVR_TICK_SIZE, DIM_OVR_VALID_MASK, DIM_OVR_ZERO_SUPPRESSION,
+    EXTENDED_TABLES_MAGIC, EXTENDED_TABLES_VERSION, METADATA_MAGIC, STRINGS_MAGIC, TABLES_MAGIC,
+    TABLE_CHUNK_VERSION,
 };
 pub use writer::{ChunkInput, SnapshotWriteOptions, SnapshotWriter, WriteStats};
 
@@ -161,7 +187,7 @@ pub const MAGIC: [u8; 4] = *b"CADF";
 pub const FORMAT_VERSION_MAJOR: u16 = 0;
 
 /// Current minor format version supported by this crate.
-pub const FORMAT_VERSION_MINOR: u16 = 1;
+pub const FORMAT_VERSION_MINOR: u16 = 2;
 
 /// Semantic version of the `.cadf` binary container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -173,11 +199,14 @@ pub struct FormatVersion {
 }
 
 impl FormatVersion {
+    /// CADF v0.1 format version.
+    pub const V0_1: Self = Self { major: 0, minor: 1 };
+
+    /// CADF v0.2 format version.
+    pub const V0_2: Self = Self { major: 0, minor: 2 };
+
     /// Format version implemented by this crate release.
-    pub const CURRENT: Self = Self {
-        major: FORMAT_VERSION_MAJOR,
-        minor: FORMAT_VERSION_MINOR,
-    };
+    pub const CURRENT: Self = Self::V0_2;
 
     /// Creates a new [`FormatVersion`].
     #[must_use]
@@ -200,8 +229,9 @@ mod tests {
 
     #[test]
     fn formats_version_display() {
-        assert_eq!(FormatVersion::new(0, 1).to_string(), "0.1");
-        assert_eq!(FormatVersion::CURRENT, FormatVersion::new(0, 1));
+        assert_eq!(FormatVersion::V0_1.to_string(), "0.1");
+        assert_eq!(FormatVersion::V0_2.to_string(), "0.2");
+        assert_eq!(FormatVersion::CURRENT, FormatVersion::V0_2);
         assert_eq!(MAGIC, *b"CADF");
     }
 }

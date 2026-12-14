@@ -28,7 +28,9 @@ use crate::limits::{
     checked_add_u64, try_alloc_zeroed_bytes, try_u64_to_usize, try_vec_with_capacity, Limits,
     WorkBudget,
 };
-use crate::schema::{Aabb3, Entity, EntityGeometry, EntityId, EntityKind};
+use crate::schema::{
+    Aabb3, Entity, EntityGeometry, EntityId, EntityKind, ENTITY_FLAG_STALE_ASSOCIATIVITY,
+};
 pub use crate::semantic_diff::{
     diff_containers_semantic, diff_documents_semantic, diff_sources_semantic, SemanticDiffEntry,
     SemanticDiffOptions, SemanticDiffReport,
@@ -38,8 +40,8 @@ use crate::spatial::{
     SpatialTile, MAX_LOCAL_TILE_SLOTS,
 };
 use crate::tables::{
-    BlockDefinition, BlockId, CoreTables, Layer, LayerId, Layout, Linetype, LinetypeId, Metadata,
-    SpaceId, StringId, StringPool, TextStyle, TextStyleId,
+    BlockDefinition, BlockId, CoreTables, ExtendedTables, Layer, LayerId, Layout, Linetype,
+    LinetypeId, Metadata, SpaceId, StringId, StringPool, TextStyle, TextStyleId,
 };
 use crate::writer::{ChunkInput, SnapshotWriteOptions, SnapshotWriter, WriteStats};
 use crate::FormatVersion;
@@ -56,20 +58,23 @@ pub const CHUNK_ID_TABLES: u64 = 3;
 /// Canonical chunk ID for the [`ExtensionStore`] chunk.
 pub const CHUNK_ID_EXTENSIONS: u64 = 4;
 
+/// Canonical chunk ID for the v0.2 [`ExtendedTables`] (`CXTB`) chunk.
+pub const CHUNK_ID_EXTENDED_TABLES: u64 = 5;
+
 /// High-nibble namespace prefix for space-scoped spatial chunks (R-trees and tiles).
 pub(crate) const SPATIAL_CHUNK_PREFIX: u64 = 0x1000_0000_0000_0000;
 
 /// High-nibble namespace prefix for authoritative blob chunks.
-pub(crate) const BLOB_CHUNK_PREFIX: u64 = 0x2000_0000_0000_0000;
+pub const BLOB_CHUNK_PREFIX: u64 = 0x2000_0000_0000_0000;
 
 /// High-nibble namespace prefix for disposable cache chunks.
-pub(crate) const DISPOSABLE_CHUNK_PREFIX: u64 = 0x3000_0000_0000_0000;
+pub const DISPOSABLE_CHUNK_PREFIX: u64 = 0x3000_0000_0000_0000;
 
 /// Mask isolating the top 4-bit chunk namespace prefix.
-pub(crate) const CHUNK_PREFIX_MASK: u64 = 0xF000_0000_0000_0000;
+pub const CHUNK_PREFIX_MASK: u64 = 0xF000_0000_0000_0000;
 
 /// Mask isolating the low 60-bit chunk namespace payload.
-pub(crate) const CHUNK_LOW60_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+pub const CHUNK_LOW60_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
 
 /// Four-byte magic prefix for an encoded CADF blob wrapper payload.
 pub(crate) const BLOB_MAGIC: [u8; 4] = *b"CBLB";
@@ -93,6 +98,34 @@ pub const fn oversized_tile_chunk_id(space_id: SpaceId) -> u64 {
 #[must_use]
 pub const fn local_tile_chunk_id(space_id: SpaceId, tile_index: u32) -> u64 {
     SPATIAL_CHUNK_PREFIX | ((space_id.0 as u64) << 24) | (2 + ((tile_index as u64) & 0x00FF_FFFF))
+}
+
+/// Computes the canonical `Blob` chunk ID for `blob_id` (low 60 bits).
+#[must_use]
+pub const fn blob_chunk_id(blob_id: u64) -> u64 {
+    BLOB_CHUNK_PREFIX | (blob_id & CHUNK_LOW60_MASK)
+}
+
+/// Returns `true` if `chunk_id` falls in the [`BLOB_CHUNK_PREFIX`] namespace.
+#[must_use]
+pub const fn is_blob_chunk_id(chunk_id: u64) -> bool {
+    (chunk_id & CHUNK_PREFIX_MASK) == BLOB_CHUNK_PREFIX
+}
+
+/// Extracts the 60-bit blob identifier from a canonical `Blob` chunk ID, if it matches.
+#[must_use]
+pub const fn blob_id_from_chunk_id(chunk_id: u64) -> Option<u64> {
+    if is_blob_chunk_id(chunk_id) {
+        Some(chunk_id & CHUNK_LOW60_MASK)
+    } else {
+        None
+    }
+}
+
+/// Computes the canonical `DisposableCache` chunk ID for `cache_id` (low 60 bits).
+#[must_use]
+pub const fn disposable_cache_chunk_id(cache_id: u64) -> u64 {
+    DISPOSABLE_CHUNK_PREFIX | (cache_id & CHUNK_LOW60_MASK)
 }
 
 /// Extracts the owning [`SpaceId`] from a canonical `SpatialIndex` chunk ID, if it matches.
@@ -149,6 +182,8 @@ pub struct Document {
     pub metadata: Metadata,
     /// Core symbol tables (layers, linetypes, text styles, blocks, layouts).
     pub tables: CoreTables,
+    /// v0.2 extended style tables (`DimStyle`, `MLeaderStyle`, `TableStyle`; omitted when empty).
+    pub extended_tables: ExtendedTables,
     /// Core entities grouped by owning drawing space.
     pub spaces: BTreeMap<SpaceId, Vec<Entity>>,
     /// Extension declarations, custom entity envelopes, and extension records.
@@ -166,6 +201,7 @@ impl PartialEq for Document {
         self.strings == other.strings
             && self.metadata == other.metadata
             && self.tables == other.tables
+            && self.extended_tables == other.extended_tables
             && self.spaces == other.spaces
             && self.extensions == other.extensions
             && self.blobs == other.blobs
@@ -192,6 +228,33 @@ impl Document {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Computes the minimum [`FormatVersion`] required to serialize this document losslessly.
+    ///
+    /// Returns [`FormatVersion::V0_2`] if any extended table, v0.2 entity kind (`13..=19`),
+    /// `ENTITY_FLAG_STALE_ASSOCIATIVITY`, or v0.2 custom-entity flag is present; otherwise
+    /// returns [`FormatVersion::V0_1`].
+    #[must_use]
+    pub fn required_format_version(&self) -> FormatVersion {
+        if !self.extended_tables.is_empty() {
+            return FormatVersion::V0_2;
+        }
+        for entities in self.spaces.values() {
+            for entity in entities {
+                if entity.geometry.kind().is_v02()
+                    || (entity.common.flags & ENTITY_FLAG_STALE_ASSOCIATIVITY) != 0
+                {
+                    return FormatVersion::V0_2;
+                }
+            }
+        }
+        for env in &self.extensions.custom_entities {
+            if (env.flags & 0x0004) != 0 {
+                return FormatVersion::V0_2;
+            }
+        }
+        FormatVersion::V0_1
     }
 
     /// Collects clones of all live core entities across all spaces in deterministic order.
@@ -458,6 +521,9 @@ impl Document {
                     }
                     doc.tables = CoreTables::decode(&payload, &limits, &mut budget)?;
                     saw_tables = true;
+                }
+                ChunkKind::ExtendedTables => {
+                    doc.extended_tables = ExtendedTables::decode(&payload, &limits, &mut budget)?;
                 }
                 ChunkKind::Extension => {
                     if saw_extensions {
@@ -1223,6 +1289,14 @@ pub fn verify_container<S: ChunkSource>(source: &S, limits: Limits) -> VerifyRep
                     report.push_error("tables_decode", format!("chunk {}: {err}", entry.chunk_id));
                 }
             },
+            ChunkKind::ExtendedTables => {
+                if let Err(err) = ExtendedTables::decode(&decoded, &limits, &mut work_budget) {
+                    report.push_error(
+                        "extended_tables_decode",
+                        format!("chunk {}: {err}", entry.chunk_id),
+                    );
+                }
+            }
             ChunkKind::Extension => {
                 match decode_extensions_chunk(&decoded, &limits, &mut work_budget) {
                     Ok(ext) => {
@@ -2141,6 +2215,9 @@ pub(crate) fn open_document_for_inspection<S: ChunkSource>(
             }
             ChunkKind::Tables => {
                 doc.tables = CoreTables::decode(&payload, &limits, &mut work_budget)?;
+            }
+            ChunkKind::ExtendedTables => {
+                doc.extended_tables = ExtendedTables::decode(&payload, &limits, &mut work_budget)?;
             }
             ChunkKind::Extension => {
                 doc.extensions = decode_extensions_chunk(&payload, &limits, &mut work_budget)?;

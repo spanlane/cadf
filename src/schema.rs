@@ -9,13 +9,20 @@ use alloc::vec::Vec;
 
 use crate::codec::{byte_stream_split_f64, byte_stream_unsplit_f64};
 use crate::error::{Error, Result};
+use crate::extensions::{OnDeletePolicy, OnTargetModifyPolicy};
 use crate::hash::xxh3_64;
 use crate::limits::{
     checked_mul_usize, try_u64_to_usize, try_vec_with_capacity, Limits, WorkBudget,
 };
+use crate::math::{
+    abs_f64 as math_abs_f64, arbitrary_axis_basis as math_arbitrary_axis_basis,
+    cross3 as math_cross3, normalize3 as math_normalize3, sqrt_f64 as math_sqrt_f64,
+    DEFAULT_NORMAL_EPS,
+};
 use crate::tables::{
     validate_finite_f64, validate_finite_point2, validate_finite_point3, BlockId, Color,
-    CoreTables, LayerId, LinetypeId, StringId, StringPool, TextStyleId,
+    CoreTables, DimStyleId, DimStyleOverrides, LayerId, LinetypeId, MLeaderStyleId, StringId,
+    StringPool, TableStyleId, TextStyleId,
 };
 
 /// Four-byte magic prefix for an encoded SoA entity tile payload.
@@ -23,6 +30,12 @@ pub const ENTITY_TILE_MAGIC: [u8; 4] = *b"CTIL";
 
 /// Wire schema version for v0.1 SoA entity tiles.
 pub const ENTITY_TILE_VERSION: u16 = 1;
+
+/// Alias for [`ENTITY_TILE_VERSION`] (`1`, core v0.1 entities only).
+pub const ENTITY_TILE_VERSION_V1: u16 = 1;
+
+/// Wire schema version for v0.2 SoA entity tiles (contains extended entities `13..=19` or v0.2 flags).
+pub const ENTITY_TILE_VERSION_V2: u16 = 2;
 
 /// Maximum permitted B-spline degree in CADF v0.1 (`1..=64`).
 pub const MAX_SPLINE_DEGREE: u16 = 64;
@@ -38,6 +51,45 @@ pub const ENTITY_FLAG_BY_LAYER: u16 = 1 << 1;
 
 /// Common entity flag: entity inherits unspecified properties from its enclosing block.
 pub const ENTITY_FLAG_BY_BLOCK: u16 = 1 << 2;
+
+/// Common entity flag (v0.2): entity's native [`AssociativeBinding`] became stale after target edit/delete.
+pub const ENTITY_FLAG_STALE_ASSOCIATIVITY: u16 = 1 << 3;
+
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: viewport display is ON.
+pub const VIEWPORT_FLAG_ON: u32 = 1 << 0;
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: viewport display is locked.
+pub const VIEWPORT_FLAG_LOCKED: u32 = 1 << 1;
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: perspective mode enabled.
+pub const VIEWPORT_FLAG_PERSPECTIVE: u32 = 1 << 2;
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: front clipping plane enabled.
+pub const VIEWPORT_FLAG_FRONT_CLIP: u32 = 1 << 3;
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: back clipping plane enabled.
+pub const VIEWPORT_FLAG_BACK_CLIP: u32 = 1 << 4;
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: UCS follow mode enabled.
+pub const VIEWPORT_FLAG_UCS_FOLLOW: u32 = 1 << 5;
+/// PaperSpace [`EntityGeometry::Viewport`] status flag: non-rectangular clip active.
+pub const VIEWPORT_FLAG_NON_RECT_CLIP: u32 = 1 << 6;
+
+/// Hard DoS cap on `rows * cols` for [`EntityGeometry::Table`] (`1_000_000` cells).
+pub const MAX_TABLE_CELLS: u64 = 1_000_000;
+
+/// Maximum layer overrides allowed on a single [`EntityGeometry::Viewport`].
+const MAX_VIEWPORT_LAYER_OVERRIDES: usize = 65_536;
+
+/// Maximum leader clusters allowed on a single [`EntityGeometry::MLeader`].
+const MAX_MLEADER_CLUSTERS: usize = 4_096;
+
+/// Maximum leader lines allowed in a single [`MLeaderCluster`].
+const MAX_MLEADER_LINES: usize = 4_096;
+
+/// Maximum block attributes allowed on an [`MLeaderContent::Block`].
+const MAX_MLEADER_ATTRIBUTES: usize = 4_096;
+
+/// Maximum anchors allowed in a single [`AssociativeBinding`].
+const MAX_ASSOCIATIVE_ANCHORS: usize = 4_096;
+
+/// Maximum merge ranges allowed on a single [`EntityGeometry::Table`].
+const MAX_TABLE_MERGES: usize = 1_000_000;
 
 /// Maximum entities allowed in a single decoded tile payload.
 const MAX_TILE_ENTITIES: usize = 1_000_000;
@@ -292,7 +344,7 @@ impl CommonProps {
     }
 }
 
-/// Wire tag identifying one of the 12 core v0.1 entity kinds.
+/// Wire tag identifying one of the 19 CADF v0.1/v0.2 entity kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntityKind {
     /// 2D lightweight polyline (`1`).
@@ -319,6 +371,20 @@ pub enum EntityKind {
     MText,
     /// Block insertion / MINSERT (`12`).
     BlockInsert,
+    /// Dimension annotation (`13`, v0.2).
+    Dimension,
+    /// PaperSpace floating viewport (`14`, v0.2).
+    Viewport,
+    /// Infinite half-line ray (`15`, v0.2).
+    Ray,
+    /// Infinite construction line (`16`, v0.2).
+    XLine,
+    /// Classic leader annotation (`17`, v0.2).
+    Leader,
+    /// Multi-leader annotation (`18`, v0.2).
+    MLeader,
+    /// Grid table (`19`, v0.2).
+    Table,
 }
 
 impl EntityKind {
@@ -338,6 +404,13 @@ impl EntityKind {
             Self::Text => 10,
             Self::MText => 11,
             Self::BlockInsert => 12,
+            Self::Dimension => 13,
+            Self::Viewport => 14,
+            Self::Ray => 15,
+            Self::XLine => 16,
+            Self::Leader => 17,
+            Self::MLeader => 18,
+            Self::Table => 19,
         }
     }
 
@@ -356,9 +429,357 @@ impl EntityKind {
             10 => Ok(Self::Text),
             11 => Ok(Self::MText),
             12 => Ok(Self::BlockInsert),
+            13 => Ok(Self::Dimension),
+            14 => Ok(Self::Viewport),
+            15 => Ok(Self::Ray),
+            16 => Ok(Self::XLine),
+            17 => Ok(Self::Leader),
+            18 => Ok(Self::MLeader),
+            19 => Ok(Self::Table),
             _ => Err(Error::InvalidData("unknown entity kind tag")),
         }
     }
+
+    /// Returns `true` for v0.2 extended entity kinds (`13..=19`).
+    #[must_use]
+    pub const fn is_v02(self) -> bool {
+        self.to_u8() >= 13
+    }
+}
+
+/// Explicit spatial classification for an entity (finite [`Aabb3`] vs. unbounded ray/xline).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpatialBounds {
+    /// Finite world-space axis-aligned bounding box.
+    Finite(Aabb3),
+    /// Unbounded entity (`Ray` or `XLine`) with a finite WCS anchor point (`origin`).
+    Unbounded {
+        /// Finite WCS anchor point (never `NaN` or `Infinity`).
+        anchor: [f64; 3],
+    },
+}
+
+/// Sub-element locator for a native v0.2 [`AssociativeAnchor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubElementRef {
+    /// Whole target entity (`tag = 0`).
+    WholeEntity,
+    /// Indexed vertex on the target entity (`tag = 1`).
+    Vertex(u32),
+    /// Indexed edge/segment on the target entity (`tag = 2`).
+    Edge(u32),
+    /// Arc or circle center (`tag = 3`).
+    ArcCenter,
+    /// Arc start point (`tag = 4`).
+    ArcStart,
+    /// Arc end point (`tag = 5`).
+    ArcEnd,
+    /// Indexed segment midpoint (`tag = 6`).
+    Midpoint(u32),
+    /// Extension-defined sub-element (`tag = 7`).
+    Custom {
+        /// Domain-specific sub-element kind tag.
+        kind: u16,
+        /// Sub-element index.
+        index: u32,
+    },
+}
+
+/// Single associative anchor referencing a target entity (or sub-element) with fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AssociativeAnchor {
+    /// Persistent target entity identifier.
+    pub target_id: EntityId,
+    /// Sub-element on the target entity.
+    pub sub_element: SubElementRef,
+    /// Canonical `xxHash3-64` fingerprint of the target entity at last sync.
+    pub target_fingerprint: u64,
+}
+
+/// Native v0.2 associativity binding stored on `Dimension`, `Leader`, and `MLeader` entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssociativeBinding {
+    /// Target anchors (must be non-empty).
+    pub anchors: Vec<AssociativeAnchor>,
+    /// Policy applied when any anchored target is deleted.
+    pub on_delete: OnDeletePolicy,
+    /// Policy applied when any anchored target's geometry changes.
+    pub on_target_modify: OnTargetModifyPolicy,
+}
+
+impl AssociativeBinding {
+    /// Validates structural invariants on this [`AssociativeBinding`].
+    pub fn validate(&self) -> Result<()> {
+        if self.anchors.is_empty() {
+            return Err(Error::InvalidData(
+                "associative binding must have at least one anchor",
+            ));
+        }
+        if self.anchors.len() > MAX_ASSOCIATIVE_ANCHORS {
+            return Err(Error::BudgetExceeded {
+                resource: "associative_anchors",
+                limit: MAX_ASSOCIATIVE_ANCHORS as u64,
+                requested: self.anchors.len() as u64,
+            });
+        }
+        for anchor in &self.anchors {
+            let _ = EntityId::new(anchor.target_id.0)?;
+        }
+        Ok(())
+    }
+}
+
+/// Typed geometry variants for [`EntityGeometry::Dimension`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DimensionKind {
+    /// Rotated/linear dimension (`tag = 0`).
+    Linear {
+        /// First extension line origin in WCS.
+        def_point_1: [f64; 3],
+        /// Second extension line origin in WCS.
+        def_point_2: [f64; 3],
+        /// Dimension line location point in WCS.
+        dim_line_point: [f64; 3],
+        /// Dimension line rotation in OCS radians.
+        rotation: f64,
+        /// Extension line oblique angle in radians.
+        oblique_angle: f64,
+    },
+    /// Aligned linear dimension (`tag = 1`).
+    Aligned {
+        /// First extension line origin in WCS.
+        def_point_1: [f64; 3],
+        /// Second extension line origin in WCS.
+        def_point_2: [f64; 3],
+        /// Dimension line location point in WCS.
+        dim_line_point: [f64; 3],
+        /// Extension line oblique angle in radians.
+        oblique_angle: f64,
+    },
+    /// Two-line angular dimension (`tag = 2`).
+    Angular {
+        /// First line start point in WCS.
+        line1_start: [f64; 3],
+        /// First line end point in WCS.
+        line1_end: [f64; 3],
+        /// Second line start point in WCS.
+        line2_start: [f64; 3],
+        /// Second line end point in WCS.
+        line2_end: [f64; 3],
+        /// Dimension arc location point in WCS.
+        arc_point: [f64; 3],
+    },
+    /// Three-point angular dimension (`tag = 3`).
+    Angular3P {
+        /// Angle vertex in WCS.
+        vertex: [f64; 3],
+        /// First leg point in WCS.
+        point_1: [f64; 3],
+        /// Second leg point in WCS.
+        point_2: [f64; 3],
+        /// Dimension arc location point in WCS.
+        arc_point: [f64; 3],
+    },
+    /// Diametric dimension (`tag = 4`).
+    Diameter {
+        /// First chord point on circle/arc in WCS.
+        chord_point_1: [f64; 3],
+        /// Second chord point on circle/arc in WCS.
+        chord_point_2: [f64; 3],
+        /// Leader length from chord point.
+        leader_length: f64,
+    },
+    /// Radial dimension (`tag = 5`).
+    Radius {
+        /// Circle/arc center point in WCS.
+        center: [f64; 3],
+        /// Chord point on circle/arc in WCS.
+        chord_point: [f64; 3],
+        /// Leader length from chord point.
+        leader_length: f64,
+    },
+    /// Ordinate dimension (`tag = 6`).
+    Ordinate {
+        /// Feature location point in WCS.
+        feature_point: [f64; 3],
+        /// Leader endpoint in WCS.
+        leader_end: [f64; 3],
+        /// `true` for X-datum ordinate, `false` for Y-datum ordinate.
+        is_x_datum: bool,
+        /// Datum origin point in WCS.
+        origin: [f64; 3],
+    },
+    /// Arc-length dimension (`tag = 7`).
+    ArcLength {
+        /// Arc center point in WCS.
+        center: [f64; 3],
+        /// First arc point in WCS.
+        point_1: [f64; 3],
+        /// Second arc point in WCS.
+        point_2: [f64; 3],
+        /// Dimension arc location point in WCS.
+        arc_point: [f64; 3],
+        /// Whether this measures a partial sub-arc.
+        is_partial: bool,
+    },
+}
+
+/// Non-rectangular clipping boundary for a PaperSpace [`EntityGeometry::Viewport`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewportClip {
+    /// References a closed planar entity in the same PaperSpace (`tag = 1`).
+    EntityRef(EntityId),
+    /// Self-contained closed 2D PaperSpace boundary loop (`tag = 2`, `vertices.len() >= 3`).
+    InlineLoop {
+        /// Planar `(x, y)` PaperSpace vertices.
+        vertices: Vec<[f64; 2]>,
+        /// Sparse `(vertex_index, bulge)` arc bulges (strictly ascending unique indices).
+        bulges: Vec<(u32, f64)>,
+    },
+}
+
+/// Per-viewport layer freeze and property overrides (sorted ascending by `layer_id`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewportLayerOverride {
+    /// Overridden layer (`Hard` ref).
+    pub layer_id: LayerId,
+    /// Whether the layer is frozen in this viewport.
+    pub frozen: bool,
+    /// Optional per-viewport layer color override.
+    pub color: Option<Color>,
+    /// Optional per-viewport layer linetype override (`Hard` ref when `Some`).
+    pub linetype_id: Option<LinetypeId>,
+    /// Optional per-viewport layer lineweight override.
+    pub lineweight: Option<i16>,
+    /// Optional per-viewport layer transparency override.
+    pub transparency: Option<u8>,
+}
+
+/// Single leader line polyline belonging to an [`MLeaderCluster`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MLeaderLine {
+    /// WCS vertices (`>= 1` point, starting at arrowhead tip).
+    pub vertices: Vec<[f64; 3]>,
+}
+
+/// Leader cluster belonging to an [`EntityGeometry::MLeader`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MLeaderCluster {
+    /// Landing point in WCS.
+    pub landing_point: [f64; 3],
+    /// Dogleg direction vector in WCS.
+    pub dogleg_vector: [f64; 3],
+    /// Dogleg length (`>= 0.0`).
+    pub dogleg_length: f64,
+    /// Leader lines radiating from this cluster.
+    pub lines: Vec<MLeaderLine>,
+}
+
+/// Content payload for [`EntityGeometry::MLeader`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MLeaderContent {
+    /// No content (`tag = 0`).
+    None,
+    /// Multi-line text content (`tag = 1`).
+    MText {
+        /// Insertion position in WCS.
+        position: [f64; 3],
+        /// Text direction vector in WCS.
+        direction: [f64; 3],
+        /// Interned text string.
+        text: StringId,
+        /// Referenced text style (`Hard` ref).
+        text_style_id: TextStyleId,
+        /// Nominal text height (`>= 0.0`).
+        text_height: f64,
+        /// Reference rectangle width (`>= 0.0`).
+        width: f64,
+        /// Text rotation in radians.
+        rotation: f64,
+        /// Attachment point code.
+        attachment: u8,
+        /// Text color.
+        color: Color,
+    },
+    /// Block content (`tag = 2`).
+    Block {
+        /// Referenced block definition (`Hard` ref).
+        block_id: BlockId,
+        /// Insertion position in WCS.
+        position: [f64; 3],
+        /// Block scale `[sx, sy, sz]`.
+        scale: [f64; 3],
+        /// Block rotation in radians.
+        rotation: f64,
+        /// Block color.
+        color: Color,
+        /// Attribute `(tag, value)` interned string pairs.
+        attributes: Vec<(StringId, StringId)>,
+    },
+}
+
+/// Cell content for [`TableCell`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableCellContent {
+    /// Empty cell (`tag = 0`).
+    Empty,
+    /// Text string cell (`tag = 1`).
+    Text(StringId),
+    /// Block cell (`tag = 2`).
+    Block {
+        /// Referenced block definition (`Hard` ref).
+        block_id: BlockId,
+        /// Block scale factor.
+        scale: f64,
+        /// Block rotation in radians.
+        rotation: f64,
+        /// Whether block auto-fits cell bounds.
+        auto_fit: bool,
+    },
+}
+
+/// Sparse cell record stored on [`EntityGeometry::Table`] (sorted strictly ascending by `(row, col)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableCell {
+    /// Zero-based row index (`< rows`).
+    pub row: u32,
+    /// Zero-based column index (`< cols`).
+    pub col: u32,
+    /// Cell content.
+    pub content: TableCellContent,
+    /// Optional per-cell text style override (`Hard` ref when `Some`).
+    pub text_style_id: Option<TextStyleId>,
+    /// Optional per-cell text height override (`> 0.0` when `Some`).
+    pub text_height: Option<f64>,
+    /// Optional per-cell text color override.
+    pub text_color: Option<Color>,
+    /// Optional per-cell background fill color override.
+    pub background_color: Option<Color>,
+    /// Cell alignment (`1..=9`).
+    pub alignment: u8,
+    /// Content rotation in radians.
+    pub rotation: f64,
+    /// Optional per-cell `[horizontal, vertical]` margins (`>= 0.0`).
+    pub margins: Option<[f64; 2]>,
+    /// Border visibility bitmask (bits 0..3: top, right, bottom, left).
+    pub border_mask: u8,
+    /// Optional per-cell border color override.
+    pub border_color: Option<Color>,
+    /// Optional per-cell border lineweight override.
+    pub border_lineweight: Option<i16>,
+}
+
+/// Rectangular merged cell range on [`EntityGeometry::Table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableCellMerge {
+    /// Inclusive top row index (`<= bottom_row`).
+    pub top_row: u32,
+    /// Inclusive bottom row index (`< rows`).
+    pub bottom_row: u32,
+    /// Inclusive left column index (`<= right_col`).
+    pub left_col: u32,
+    /// Inclusive right column index (`< cols`).
+    pub right_col: u32,
 }
 
 /// Single 2D boundary loop belonging to a [`EntityGeometry::Hatch`].
@@ -532,6 +953,155 @@ pub enum EntityGeometry {
         /// Sparse extrusion normal (`None` represents default `(0, 0, 1)`).
         extrusion: Option<[f64; 3]>,
     },
+    /// Dimension annotation (v0.2, `tag = 13`).
+    Dimension {
+        /// Referenced dimension style (`Hard` ref).
+        dim_style_id: DimStyleId,
+        /// Compact bitmask per-entity style overrides.
+        overrides: DimStyleOverrides,
+        /// Typed dimension geometry variant.
+        kind: DimensionKind,
+        /// Optional dimension text midpoint in WCS.
+        text_midpoint: Option<[f64; 3]>,
+        /// Optional explicit text override string (`None` = use computed measurement).
+        text_override: Option<StringId>,
+        /// Text rotation in OCS radians.
+        text_rotation: f64,
+        /// Attachment point (`1..=9`).
+        attachment_point: u8,
+        /// Optional cached actual measurement value.
+        actual_measurement: Option<f64>,
+        /// Optional associative anonymous dimension block (`Hard` ref when `Some`).
+        assoc_block_id: Option<BlockId>,
+        /// Optional native v0.2 associative binding.
+        associative: Option<AssociativeBinding>,
+        /// Sparse extrusion normal (`None` represents default `(0, 0, 1)`).
+        extrusion: Option<[f64; 3]>,
+    },
+    /// PaperSpace floating viewport (v0.2, `tag = 14`).
+    Viewport {
+        /// PaperSpace center point in WCS.
+        center: [f64; 3],
+        /// PaperSpace frame width (`> 0.0`).
+        width: f64,
+        /// PaperSpace frame height (`> 0.0`).
+        height: f64,
+        /// DCS 2D view center offset.
+        view_center: [f64; 2],
+        /// ModelSpace WCS camera target.
+        view_target: [f64; 3],
+        /// ModelSpace WCS view direction (non-zero finite).
+        view_direction: [f64; 3],
+        /// ModelSpace view height in DCS (`> 0.0`).
+        view_height: f64,
+        /// DCS view twist angle in radians.
+        twist_angle: f64,
+        /// Perspective lens length in mm (`> 0.0`, default `50.0`).
+        lens_length: f64,
+        /// Front clipping plane distance.
+        front_clip_z: f64,
+        /// Back clipping plane distance.
+        back_clip_z: f64,
+        /// PaperSpace viewport number (`0` unassigned or `>= 2`; `1` is reserved for synthetic overall).
+        viewport_number: i16,
+        /// Bitflags (`VIEWPORT_FLAG_*`).
+        status_flags: u32,
+        /// Optional non-rectangular clipping boundary.
+        clip: Option<ViewportClip>,
+        /// Per-viewport layer overrides sorted strictly ascending by `layer_id`.
+        layer_overrides: Vec<ViewportLayerOverride>,
+    },
+    /// Infinite half-line ray (v0.2, `tag = 15`, unbounded Tier 0).
+    Ray {
+        /// WCS origin point.
+        origin: [f64; 3],
+        /// Non-zero WCS direction vector.
+        direction: [f64; 3],
+    },
+    /// Infinite construction line (v0.2, `tag = 16`, unbounded Tier 0).
+    XLine {
+        /// WCS anchor point on the line.
+        origin: [f64; 3],
+        /// Non-zero WCS direction vector.
+        direction: [f64; 3],
+    },
+    /// Classic leader annotation (v0.2, `tag = 17`).
+    Leader {
+        /// WCS leader vertices (`>= 2` points).
+        vertices: Vec<[f64; 3]>,
+        /// Referenced dimension style (`Hard` ref).
+        dim_style_id: DimStyleId,
+        /// Compact bitmask per-entity style overrides.
+        overrides: DimStyleOverrides,
+        /// Optional attached annotation entity (`Hard` ref when `Some`).
+        annotation_ref: Option<EntityId>,
+        /// Annotation type (`0 = Text`, `1 = Tolerance`, `2 = Block`, `3 = None`).
+        annotation_type: u8,
+        /// Whether arrowhead is enabled.
+        arrowhead_enabled: bool,
+        /// Whether hookline is enabled.
+        hookline_enabled: bool,
+        /// Hookline direction relative to horizontal direction.
+        hookline_positive_x: bool,
+        /// `true` for spline leader path, `false` for straight segments.
+        spline_path: bool,
+        /// Horizontal direction vector in WCS.
+        horizontal_dir: [f64; 3],
+        /// Associated annotation text height (`>= 0.0`).
+        text_height: f64,
+        /// Associated annotation text width (`>= 0.0`).
+        text_width: f64,
+        /// Optional native v0.2 associative binding.
+        associative: Option<AssociativeBinding>,
+        /// Sparse extrusion normal (`None` represents default `(0, 0, 1)`).
+        extrusion: Option<[f64; 3]>,
+    },
+    /// Multi-leader annotation (v0.2, `tag = 18`).
+    MLeader {
+        /// Referenced multi-leader style (`Hard` ref).
+        style_id: MLeaderStyleId,
+        /// Leader clusters.
+        leader_clusters: Vec<MLeaderCluster>,
+        /// MLeader content (`None`, `MText`, or `Block`).
+        content: MLeaderContent,
+        /// Overall scale (`> 0.0`).
+        scale: f64,
+        /// Leader type (`0 = None`, `1 = Straight`, `2 = Spline`).
+        leader_type: u8,
+        /// Whether landing is enabled.
+        enable_landing: bool,
+        /// Whether dogleg is enabled.
+        enable_dogleg: bool,
+        /// Optional native v0.2 associative binding.
+        associative: Option<AssociativeBinding>,
+        /// Sparse extrusion normal (`None` represents default `(0, 0, 1)`).
+        extrusion: Option<[f64; 3]>,
+    },
+    /// Grid table (v0.2, `tag = 19`).
+    Table {
+        /// Referenced table style (`Hard` ref).
+        style_id: TableStyleId,
+        /// WCS insertion corner point.
+        position: [f64; 3],
+        /// WCS horizontal direction vector (non-zero finite).
+        direction: [f64; 3],
+        /// Number of rows (`>= 1`, `rows * cols <= 1_000_000`).
+        rows: u32,
+        /// Number of columns (`>= 1`, `rows * cols <= 1_000_000`).
+        cols: u32,
+        /// Row heights (`len == rows`, each `> 0.0`).
+        row_heights: Vec<f64>,
+        /// Column widths (`len == cols`, each `> 0.0`).
+        col_widths: Vec<f64>,
+        /// Flow direction (`0 = Down`, `1 = Up`).
+        flow_direction: u8,
+        /// Sparse cells sorted strictly ascending by `(row, col)`.
+        cells: Vec<TableCell>,
+        /// Merged cell ranges.
+        merges: Vec<TableCellMerge>,
+        /// Sparse extrusion normal (`None` represents default `(0, 0, 1)`).
+        extrusion: Option<[f64; 3]>,
+    },
 }
 
 impl EntityGeometry {
@@ -551,7 +1121,20 @@ impl EntityGeometry {
             Self::Text { .. } => EntityKind::Text,
             Self::MText { .. } => EntityKind::MText,
             Self::BlockInsert { .. } => EntityKind::BlockInsert,
+            Self::Dimension { .. } => EntityKind::Dimension,
+            Self::Viewport { .. } => EntityKind::Viewport,
+            Self::Ray { .. } => EntityKind::Ray,
+            Self::XLine { .. } => EntityKind::XLine,
+            Self::Leader { .. } => EntityKind::Leader,
+            Self::MLeader { .. } => EntityKind::MLeader,
+            Self::Table { .. } => EntityKind::Table,
         }
+    }
+
+    /// Returns `true` for unbounded geometry kinds (`Ray`, `XLine`).
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        matches!(self, Self::Ray { .. } | Self::XLine { .. })
     }
 
     /// Returns the normalized sparse extrusion normal (`None` if default `(0, 0, 1)`).
@@ -565,10 +1148,18 @@ impl EntityGeometry {
             | Self::Ellipse { extrusion, .. }
             | Self::Text { extrusion, .. }
             | Self::MText { extrusion, .. }
-            | Self::BlockInsert { extrusion, .. } => *extrusion,
-            Self::Point(_) | Self::Line { .. } | Self::Polyline3d { .. } | Self::Spline { .. } => {
-                None
-            }
+            | Self::BlockInsert { extrusion, .. }
+            | Self::Dimension { extrusion, .. }
+            | Self::Leader { extrusion, .. }
+            | Self::MLeader { extrusion, .. }
+            | Self::Table { extrusion, .. } => *extrusion,
+            Self::Point(_)
+            | Self::Line { .. }
+            | Self::Polyline3d { .. }
+            | Self::Spline { .. }
+            | Self::Viewport { .. }
+            | Self::Ray { .. }
+            | Self::XLine { .. } => None,
         };
         normalize_extrusion(raw)
     }
@@ -797,6 +1388,465 @@ impl EntityGeometry {
                 validate_finite_f64(*col_spacing, "block_insert.col_spacing")?;
                 validate_sparse_extrusion(*extrusion)?;
             }
+            Self::Dimension {
+                overrides,
+                kind,
+                text_midpoint,
+                text_rotation,
+                attachment_point,
+                actual_measurement,
+                associative,
+                extrusion,
+                ..
+            } => {
+                overrides.validate()?;
+                match kind {
+                    DimensionKind::Linear {
+                        def_point_1,
+                        def_point_2,
+                        dim_line_point,
+                        rotation,
+                        oblique_angle,
+                    } => {
+                        validate_finite_point3(*def_point_1, "dimension.def_point_1")?;
+                        validate_finite_point3(*def_point_2, "dimension.def_point_2")?;
+                        validate_finite_point3(*dim_line_point, "dimension.dim_line_point")?;
+                        validate_finite_f64(*rotation, "dimension.rotation")?;
+                        validate_finite_f64(*oblique_angle, "dimension.oblique_angle")?;
+                    }
+                    DimensionKind::Aligned {
+                        def_point_1,
+                        def_point_2,
+                        dim_line_point,
+                        oblique_angle,
+                    } => {
+                        validate_finite_point3(*def_point_1, "dimension.def_point_1")?;
+                        validate_finite_point3(*def_point_2, "dimension.def_point_2")?;
+                        validate_finite_point3(*dim_line_point, "dimension.dim_line_point")?;
+                        validate_finite_f64(*oblique_angle, "dimension.oblique_angle")?;
+                    }
+                    DimensionKind::Angular {
+                        line1_start,
+                        line1_end,
+                        line2_start,
+                        line2_end,
+                        arc_point,
+                    } => {
+                        validate_finite_point3(*line1_start, "dimension.line1_start")?;
+                        validate_finite_point3(*line1_end, "dimension.line1_end")?;
+                        validate_finite_point3(*line2_start, "dimension.line2_start")?;
+                        validate_finite_point3(*line2_end, "dimension.line2_end")?;
+                        validate_finite_point3(*arc_point, "dimension.arc_point")?;
+                    }
+                    DimensionKind::Angular3P {
+                        vertex,
+                        point_1,
+                        point_2,
+                        arc_point,
+                    } => {
+                        validate_finite_point3(*vertex, "dimension.vertex")?;
+                        validate_finite_point3(*point_1, "dimension.point_1")?;
+                        validate_finite_point3(*point_2, "dimension.point_2")?;
+                        validate_finite_point3(*arc_point, "dimension.arc_point")?;
+                    }
+                    DimensionKind::Diameter {
+                        chord_point_1,
+                        chord_point_2,
+                        leader_length,
+                    } => {
+                        validate_finite_point3(*chord_point_1, "dimension.chord_point_1")?;
+                        validate_finite_point3(*chord_point_2, "dimension.chord_point_2")?;
+                        validate_finite_f64(*leader_length, "dimension.leader_length")?;
+                    }
+                    DimensionKind::Radius {
+                        center,
+                        chord_point,
+                        leader_length,
+                    } => {
+                        validate_finite_point3(*center, "dimension.center")?;
+                        validate_finite_point3(*chord_point, "dimension.chord_point")?;
+                        validate_finite_f64(*leader_length, "dimension.leader_length")?;
+                    }
+                    DimensionKind::Ordinate {
+                        feature_point,
+                        leader_end,
+                        origin,
+                        ..
+                    } => {
+                        validate_finite_point3(*feature_point, "dimension.feature_point")?;
+                        validate_finite_point3(*leader_end, "dimension.leader_end")?;
+                        validate_finite_point3(*origin, "dimension.origin")?;
+                    }
+                    DimensionKind::ArcLength {
+                        center,
+                        point_1,
+                        point_2,
+                        arc_point,
+                        ..
+                    } => {
+                        validate_finite_point3(*center, "dimension.center")?;
+                        validate_finite_point3(*point_1, "dimension.point_1")?;
+                        validate_finite_point3(*point_2, "dimension.point_2")?;
+                        validate_finite_point3(*arc_point, "dimension.arc_point")?;
+                    }
+                }
+                if let Some(mp) = text_midpoint {
+                    validate_finite_point3(*mp, "dimension.text_midpoint")?;
+                }
+                validate_finite_f64(*text_rotation, "dimension.text_rotation")?;
+                if *attachment_point < 1 || *attachment_point > 9 {
+                    return Err(Error::InvalidData(
+                        "dimension.attachment_point must be in 1..=9",
+                    ));
+                }
+                if let Some(m) = actual_measurement {
+                    validate_finite_f64(*m, "dimension.actual_measurement")?;
+                }
+                if let Some(assoc) = associative {
+                    assoc.validate()?;
+                }
+                validate_sparse_extrusion(*extrusion)?;
+            }
+            Self::Viewport {
+                center,
+                width,
+                height,
+                view_center,
+                view_target,
+                view_direction,
+                view_height,
+                twist_angle,
+                lens_length,
+                front_clip_z,
+                back_clip_z,
+                viewport_number,
+                clip,
+                layer_overrides,
+                ..
+            } => {
+                validate_finite_point3(*center, "viewport.center")?;
+                validate_finite_f64(*width, "viewport.width")?;
+                validate_finite_f64(*height, "viewport.height")?;
+                if *width <= 0.0 || *height <= 0.0 {
+                    return Err(Error::InvalidData("viewport width and height must be > 0"));
+                }
+                validate_finite_point2(*view_center, "viewport.view_center")?;
+                validate_finite_point3(*view_target, "viewport.view_target")?;
+                validate_nonzero_dir3(*view_direction, "viewport.view_direction")?;
+                validate_finite_f64(*view_height, "viewport.view_height")?;
+                if *view_height <= 0.0 {
+                    return Err(Error::InvalidData("viewport.view_height must be > 0"));
+                }
+                validate_finite_f64(*twist_angle, "viewport.twist_angle")?;
+                validate_finite_f64(*lens_length, "viewport.lens_length")?;
+                if *lens_length <= 0.0 {
+                    return Err(Error::InvalidData("viewport.lens_length must be > 0"));
+                }
+                validate_finite_f64(*front_clip_z, "viewport.front_clip_z")?;
+                validate_finite_f64(*back_clip_z, "viewport.back_clip_z")?;
+                if *viewport_number != 0 && *viewport_number < 2 {
+                    return Err(Error::InvalidData(
+                        "viewport.viewport_number must be 0 or >= 2 (1 is reserved for overall viewport)",
+                    ));
+                }
+                if let Some(c) = clip {
+                    match c {
+                        ViewportClip::EntityRef(id) => {
+                            let _ = EntityId::new(id.0)?;
+                        }
+                        ViewportClip::InlineLoop { vertices, bulges } => {
+                            if vertices.len() < 3 {
+                                return Err(Error::InvalidData(
+                                    "viewport inline clip loop must have >= 3 vertices",
+                                ));
+                            }
+                            for &v in vertices {
+                                validate_finite_point2(v, "viewport.clip.vertex")?;
+                            }
+                            let mut prev_idx: Option<u32> = None;
+                            for &(idx, bulge) in bulges {
+                                if (idx as usize) >= vertices.len() {
+                                    return Err(Error::InvalidData(
+                                        "viewport clip bulge index out of bounds",
+                                    ));
+                                }
+                                if let Some(p) = prev_idx {
+                                    if idx <= p {
+                                        return Err(Error::InvalidData(
+                                            "viewport clip bulge indices must be strictly ascending",
+                                        ));
+                                    }
+                                }
+                                prev_idx = Some(idx);
+                                validate_finite_f64(bulge, "viewport.clip.bulge")?;
+                            }
+                        }
+                    }
+                }
+                if layer_overrides.len() > MAX_VIEWPORT_LAYER_OVERRIDES {
+                    return Err(Error::BudgetExceeded {
+                        resource: "viewport_layer_overrides",
+                        limit: MAX_VIEWPORT_LAYER_OVERRIDES as u64,
+                        requested: layer_overrides.len() as u64,
+                    });
+                }
+                let mut prev_layer: Option<LayerId> = None;
+                for ovr in layer_overrides {
+                    if let Some(prev) = prev_layer {
+                        if ovr.layer_id <= prev {
+                            return Err(Error::InvalidData(
+                                "viewport.layer_overrides must be sorted strictly ascending by layer_id",
+                            ));
+                        }
+                    }
+                    prev_layer = Some(ovr.layer_id);
+                }
+            }
+            Self::Ray { origin, direction } | Self::XLine { origin, direction } => {
+                validate_finite_point3(*origin, "unbounded.origin")?;
+                validate_nonzero_dir3(*direction, "unbounded.direction")?;
+            }
+            Self::Leader {
+                vertices,
+                overrides,
+                annotation_ref,
+                annotation_type,
+                horizontal_dir,
+                text_height,
+                text_width,
+                associative,
+                extrusion,
+                ..
+            } => {
+                if vertices.len() < 2 {
+                    return Err(Error::InvalidData("leader must have >= 2 vertices"));
+                }
+                for &v in vertices {
+                    validate_finite_point3(v, "leader.vertex")?;
+                }
+                overrides.validate()?;
+                if let Some(id) = annotation_ref {
+                    let _ = EntityId::new(id.0)?;
+                }
+                if *annotation_type > 3 {
+                    return Err(Error::InvalidData(
+                        "leader.annotation_type must be in 0..=3",
+                    ));
+                }
+                validate_finite_point3(*horizontal_dir, "leader.horizontal_dir")?;
+                validate_finite_f64(*text_height, "leader.text_height")?;
+                validate_finite_f64(*text_width, "leader.text_width")?;
+                if *text_height < 0.0 || *text_width < 0.0 {
+                    return Err(Error::InvalidData(
+                        "leader text_height/text_width must be >= 0",
+                    ));
+                }
+                if let Some(assoc) = associative {
+                    assoc.validate()?;
+                }
+                validate_sparse_extrusion(*extrusion)?;
+            }
+            Self::MLeader {
+                leader_clusters,
+                content,
+                scale,
+                leader_type,
+                associative,
+                extrusion,
+                ..
+            } => {
+                if leader_clusters.len() > MAX_MLEADER_CLUSTERS {
+                    return Err(Error::BudgetExceeded {
+                        resource: "mleader_clusters",
+                        limit: MAX_MLEADER_CLUSTERS as u64,
+                        requested: leader_clusters.len() as u64,
+                    });
+                }
+                for cluster in leader_clusters {
+                    validate_finite_point3(cluster.landing_point, "mleader.landing_point")?;
+                    validate_finite_point3(cluster.dogleg_vector, "mleader.dogleg_vector")?;
+                    validate_finite_f64(cluster.dogleg_length, "mleader.dogleg_length")?;
+                    if cluster.dogleg_length < 0.0 {
+                        return Err(Error::InvalidData("mleader.dogleg_length must be >= 0"));
+                    }
+                    if cluster.lines.len() > MAX_MLEADER_LINES {
+                        return Err(Error::BudgetExceeded {
+                            resource: "mleader_lines",
+                            limit: MAX_MLEADER_LINES as u64,
+                            requested: cluster.lines.len() as u64,
+                        });
+                    }
+                    for line in &cluster.lines {
+                        if line.vertices.is_empty() {
+                            return Err(Error::InvalidData("mleader line must have >= 1 vertex"));
+                        }
+                        for &v in &line.vertices {
+                            validate_finite_point3(v, "mleader.line.vertex")?;
+                        }
+                    }
+                }
+                match content {
+                    MLeaderContent::None => {}
+                    MLeaderContent::MText {
+                        position,
+                        direction,
+                        text_height,
+                        width,
+                        rotation,
+                        ..
+                    } => {
+                        validate_finite_point3(*position, "mleader.mtext.position")?;
+                        validate_finite_point3(*direction, "mleader.mtext.direction")?;
+                        validate_finite_f64(*text_height, "mleader.mtext.text_height")?;
+                        validate_finite_f64(*width, "mleader.mtext.width")?;
+                        if *text_height < 0.0 || *width < 0.0 {
+                            return Err(Error::InvalidData(
+                                "mleader mtext text_height/width must be >= 0",
+                            ));
+                        }
+                        validate_finite_f64(*rotation, "mleader.mtext.rotation")?;
+                    }
+                    MLeaderContent::Block {
+                        position,
+                        scale: b_scale,
+                        rotation,
+                        attributes,
+                        ..
+                    } => {
+                        validate_finite_point3(*position, "mleader.block.position")?;
+                        validate_finite_point3(*b_scale, "mleader.block.scale")?;
+                        validate_finite_f64(*rotation, "mleader.block.rotation")?;
+                        if attributes.len() > MAX_MLEADER_ATTRIBUTES {
+                            return Err(Error::BudgetExceeded {
+                                resource: "mleader_attributes",
+                                limit: MAX_MLEADER_ATTRIBUTES as u64,
+                                requested: attributes.len() as u64,
+                            });
+                        }
+                    }
+                }
+                validate_finite_f64(*scale, "mleader.scale")?;
+                if *scale <= 0.0 {
+                    return Err(Error::InvalidData("mleader.scale must be > 0"));
+                }
+                if *leader_type > 2 {
+                    return Err(Error::InvalidData("mleader.leader_type must be in 0..=2"));
+                }
+                if let Some(assoc) = associative {
+                    assoc.validate()?;
+                }
+                validate_sparse_extrusion(*extrusion)?;
+            }
+            Self::Table {
+                position,
+                direction,
+                rows,
+                cols,
+                row_heights,
+                col_widths,
+                flow_direction,
+                cells,
+                merges,
+                extrusion,
+                ..
+            } => {
+                validate_finite_point3(*position, "table.position")?;
+                validate_nonzero_dir3(*direction, "table.direction")?;
+                if *rows == 0 || *cols == 0 {
+                    return Err(Error::InvalidData("table rows and cols must be >= 1"));
+                }
+                let total_cells = u64::from(*rows).saturating_mul(u64::from(*cols));
+                if total_cells > MAX_TABLE_CELLS {
+                    return Err(Error::BudgetExceeded {
+                        resource: "table_cells",
+                        limit: MAX_TABLE_CELLS,
+                        requested: total_cells,
+                    });
+                }
+                if row_heights.len() != *rows as usize {
+                    return Err(Error::InvalidData(
+                        "table.row_heights length must equal rows",
+                    ));
+                }
+                for &h in row_heights {
+                    validate_finite_f64(h, "table.row_height")?;
+                    if h <= 0.0 {
+                        return Err(Error::InvalidData("table.row_height must be > 0"));
+                    }
+                }
+                if col_widths.len() != *cols as usize {
+                    return Err(Error::InvalidData(
+                        "table.col_widths length must equal cols",
+                    ));
+                }
+                for &w in col_widths {
+                    validate_finite_f64(w, "table.col_width")?;
+                    if w <= 0.0 {
+                        return Err(Error::InvalidData("table.col_width must be > 0"));
+                    }
+                }
+                if *flow_direction > 1 {
+                    return Err(Error::InvalidData("table.flow_direction must be 0 or 1"));
+                }
+                if (cells.len() as u64) > total_cells {
+                    return Err(Error::InvalidData("table cells count exceeds rows * cols"));
+                }
+                let mut prev_cell: Option<(u32, u32)> = None;
+                for cell in cells {
+                    if cell.row >= *rows || cell.col >= *cols {
+                        return Err(Error::InvalidData("table cell (row, col) out of bounds"));
+                    }
+                    let key = (cell.row, cell.col);
+                    if let Some(prev) = prev_cell {
+                        if key <= prev {
+                            return Err(Error::InvalidData(
+                                "table cells must be sorted strictly ascending by (row, col)",
+                            ));
+                        }
+                    }
+                    prev_cell = Some(key);
+                    if let TableCellContent::Block {
+                        scale, rotation, ..
+                    } = &cell.content
+                    {
+                        validate_finite_f64(*scale, "table.cell.block.scale")?;
+                        validate_finite_f64(*rotation, "table.cell.block.rotation")?;
+                    }
+                    if let Some(h) = cell.text_height {
+                        validate_finite_f64(h, "table.cell.text_height")?;
+                        if h <= 0.0 {
+                            return Err(Error::InvalidData("table.cell.text_height must be > 0"));
+                        }
+                    }
+                    if cell.alignment < 1 || cell.alignment > 9 {
+                        return Err(Error::InvalidData("table.cell.alignment must be in 1..=9"));
+                    }
+                    validate_finite_f64(cell.rotation, "table.cell.rotation")?;
+                    if let Some(m) = cell.margins {
+                        validate_finite_point2(m, "table.cell.margins")?;
+                        if m[0] < 0.0 || m[1] < 0.0 {
+                            return Err(Error::InvalidData("table.cell.margins must be >= 0"));
+                        }
+                    }
+                }
+                if merges.len() > MAX_TABLE_MERGES {
+                    return Err(Error::BudgetExceeded {
+                        resource: "table_merges",
+                        limit: MAX_TABLE_MERGES as u64,
+                        requested: merges.len() as u64,
+                    });
+                }
+                for m in merges {
+                    if m.top_row > m.bottom_row
+                        || m.bottom_row >= *rows
+                        || m.left_col > m.right_col
+                        || m.right_col >= *cols
+                    {
+                        return Err(Error::InvalidData("table merge range out of bounds"));
+                    }
+                }
+                validate_sparse_extrusion(*extrusion)?;
+            }
         }
         Ok(())
     }
@@ -918,6 +1968,165 @@ impl EntityGeometry {
                     [position[0] - span, position[1] - span, position[2] - z_span],
                     [position[0] + span, position[1] + span, position[2] + z_span],
                 )
+            }
+            Self::Dimension {
+                kind,
+                text_midpoint,
+                ..
+            } => {
+                let mut aabb = match kind {
+                    DimensionKind::Linear {
+                        def_point_1,
+                        def_point_2,
+                        dim_line_point,
+                        ..
+                    }
+                    | DimensionKind::Aligned {
+                        def_point_1,
+                        def_point_2,
+                        dim_line_point,
+                        ..
+                    } => Aabb3::from_points(&[*def_point_1, *def_point_2, *dim_line_point])?,
+                    DimensionKind::Angular {
+                        line1_start,
+                        line1_end,
+                        line2_start,
+                        line2_end,
+                        arc_point,
+                    } => Aabb3::from_points(&[
+                        *line1_start,
+                        *line1_end,
+                        *line2_start,
+                        *line2_end,
+                        *arc_point,
+                    ])?,
+                    DimensionKind::Angular3P {
+                        vertex,
+                        point_1,
+                        point_2,
+                        arc_point,
+                    } => Aabb3::from_points(&[*vertex, *point_1, *point_2, *arc_point])?,
+                    DimensionKind::Diameter {
+                        chord_point_1,
+                        chord_point_2,
+                        ..
+                    } => Aabb3::from_points(&[*chord_point_1, *chord_point_2])?,
+                    DimensionKind::Radius {
+                        center,
+                        chord_point,
+                        ..
+                    } => Aabb3::from_points(&[*center, *chord_point])?,
+                    DimensionKind::Ordinate {
+                        feature_point,
+                        leader_end,
+                        origin,
+                        ..
+                    } => Aabb3::from_points(&[*feature_point, *leader_end, *origin])?,
+                    DimensionKind::ArcLength {
+                        center,
+                        point_1,
+                        point_2,
+                        arc_point,
+                        ..
+                    } => Aabb3::from_points(&[*center, *point_1, *point_2, *arc_point])?,
+                };
+                if let Some(mp) = text_midpoint {
+                    aabb = aabb.union(&Aabb3::from_point(*mp)?);
+                }
+                Ok(aabb)
+            }
+            Self::Viewport {
+                center,
+                width,
+                height,
+                clip,
+                ..
+            } => {
+                let hw = *width * 0.5;
+                let hh = *height * 0.5;
+                let mut aabb = Aabb3::new(
+                    [center[0] - hw, center[1] - hh, center[2]],
+                    [center[0] + hw, center[1] + hh, center[2]],
+                )?;
+                if let Some(ViewportClip::InlineLoop { vertices, bulges }) = clip {
+                    let clip_aabb = planar_polyline_aabb(vertices, bulges, true, center[2], None)?;
+                    aabb = aabb.union(&clip_aabb);
+                }
+                Ok(aabb)
+            }
+            Self::Ray { origin, .. } | Self::XLine { origin, .. } => Aabb3::from_point(*origin),
+            Self::Leader { vertices, .. } => Aabb3::from_points(vertices),
+            Self::MLeader {
+                leader_clusters,
+                content,
+                ..
+            } => {
+                let mut acc: Option<Aabb3> = None;
+                let mut include_pt = |p: [f64; 3]| -> Result<()> {
+                    let b = Aabb3::from_point(p)?;
+                    acc = Some(match acc {
+                        Some(cur) => cur.union(&b),
+                        None => b,
+                    });
+                    Ok(())
+                };
+                for cluster in leader_clusters {
+                    include_pt(cluster.landing_point)?;
+                    for line in &cluster.lines {
+                        for &v in &line.vertices {
+                            include_pt(v)?;
+                        }
+                    }
+                }
+                match content {
+                    MLeaderContent::None => {}
+                    MLeaderContent::MText { position, .. }
+                    | MLeaderContent::Block { position, .. } => {
+                        include_pt(*position)?;
+                    }
+                }
+                match acc {
+                    Some(b) => Ok(b),
+                    None => Aabb3::from_point([0.0, 0.0, 0.0]),
+                }
+            }
+            Self::Table {
+                position,
+                direction,
+                row_heights,
+                col_widths,
+                flow_direction,
+                extrusion,
+                ..
+            } => {
+                let x_axis = math_normalize3(*direction);
+                let z_axis = math_normalize3(extrusion.unwrap_or(DEFAULT_EXTRUSION_NORMAL));
+                let y_raw = math_cross3(z_axis, x_axis);
+                let y_axis = if vec3_len(y_raw) <= DEFAULT_NORMAL_EPS {
+                    math_arbitrary_axis_basis(z_axis).v
+                } else {
+                    math_normalize3(y_raw)
+                };
+                let total_w: f64 = col_widths.iter().copied().sum();
+                let total_h: f64 = row_heights.iter().copied().sum();
+                let h_sign = if *flow_direction == 0 { -1.0 } else { 1.0 };
+                let p0 = *position;
+                let p1 = [
+                    p0[0] + x_axis[0] * total_w,
+                    p0[1] + x_axis[1] * total_w,
+                    p0[2] + x_axis[2] * total_w,
+                ];
+                let p2 = [
+                    p0[0] + y_axis[0] * (h_sign * total_h),
+                    p0[1] + y_axis[1] * (h_sign * total_h),
+                    p0[2] + y_axis[2] * (h_sign * total_h),
+                ];
+                let p3 = [
+                    p1[0] + y_axis[0] * (h_sign * total_h),
+                    p1[1] + y_axis[1] * (h_sign * total_h),
+                    p1[2] + y_axis[2] * (h_sign * total_h),
+                ];
+                Aabb3::from_points(&[p0, p1, p2, p3])
             }
         }
     }
@@ -1112,6 +2321,83 @@ impl Entity {
     pub fn aabb_with_context(&self, tables: &CoreTables, strings: &StringPool) -> Result<Aabb3> {
         self.common.validate()?;
         self.geometry.aabb_with_context(tables, strings)
+    }
+
+    /// Returns `true` for unbounded entities (`Ray`, `XLine`).
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        self.geometry.is_unbounded()
+    }
+
+    /// Classifies this entity's spatial bounds as either [`SpatialBounds::Finite`] or
+    /// [`SpatialBounds::Unbounded`].
+    pub fn spatial_bounds(&self) -> Result<SpatialBounds> {
+        self.common.validate()?;
+        self.geometry.validate()?;
+        match &self.geometry {
+            EntityGeometry::Ray { origin, .. } | EntityGeometry::XLine { origin, .. } => {
+                Ok(SpatialBounds::Unbounded { anchor: *origin })
+            }
+            _ => Ok(SpatialBounds::Finite(self.geometry.aabb()?)),
+        }
+    }
+
+    /// Classifies this entity's spatial bounds with [`CoreTables`] and [`StringPool`] context.
+    pub fn spatial_bounds_with_context(
+        &self,
+        tables: &CoreTables,
+        strings: &StringPool,
+    ) -> Result<SpatialBounds> {
+        self.common.validate()?;
+        self.geometry.validate()?;
+        match &self.geometry {
+            EntityGeometry::Ray { origin, .. } | EntityGeometry::XLine { origin, .. } => {
+                Ok(SpatialBounds::Unbounded { anchor: *origin })
+            }
+            _ => Ok(SpatialBounds::Finite(
+                self.geometry.aabb_with_context(tables, strings)?,
+            )),
+        }
+    }
+
+    /// Tests whether this entity intersects `bbox`, using exact 3D slab intersection for
+    /// unbounded [`EntityGeometry::Ray`] (`t >= 0`) and [`EntityGeometry::XLine`] (`t in R`)
+    /// and AABB overlap for finite entities.
+    pub fn intersects_aabb(&self, bbox: &Aabb3) -> Result<bool> {
+        self.common.validate()?;
+        self.geometry.validate()?;
+        match &self.geometry {
+            EntityGeometry::Ray { origin, direction } => Ok(ray_or_xline_intersects_aabb(
+                *origin, *direction, true, bbox,
+            )),
+            EntityGeometry::XLine { origin, direction } => Ok(ray_or_xline_intersects_aabb(
+                *origin, *direction, false, bbox,
+            )),
+            _ => Ok(self.geometry.aabb()?.intersects(bbox)),
+        }
+    }
+
+    /// Context-aware variant of [`Entity::intersects_aabb`].
+    pub fn intersects_aabb_with_context(
+        &self,
+        bbox: &Aabb3,
+        tables: &CoreTables,
+        strings: &StringPool,
+    ) -> Result<bool> {
+        self.common.validate()?;
+        self.geometry.validate()?;
+        match &self.geometry {
+            EntityGeometry::Ray { origin, direction } => Ok(ray_or_xline_intersects_aabb(
+                *origin, *direction, true, bbox,
+            )),
+            EntityGeometry::XLine { origin, direction } => Ok(ray_or_xline_intersects_aabb(
+                *origin, *direction, false, bbox,
+            )),
+            _ => Ok(self
+                .geometry
+                .aabb_with_context(tables, strings)?
+                .intersects(bbox)),
+        }
     }
 }
 
@@ -1345,6 +2631,411 @@ pub fn canonical_geometry_fingerprint(entity: &Entity) -> u64 {
             buf.extend_from_slice(&cols.to_le_bytes());
             buf.extend_from_slice(&row_spacing.to_bits().to_le_bytes());
             buf.extend_from_slice(&col_spacing.to_bits().to_le_bytes());
+        }
+        EntityGeometry::Dimension {
+            dim_style_id,
+            overrides,
+            kind,
+            text_midpoint,
+            text_override,
+            text_rotation,
+            attachment_point,
+            actual_measurement,
+            assoc_block_id,
+            associative,
+            ..
+        } => {
+            buf.extend_from_slice(&dim_style_id.0.to_le_bytes());
+            let _ = overrides.encode_into(&mut buf);
+            match kind {
+                DimensionKind::Linear {
+                    def_point_1,
+                    def_point_2,
+                    dim_line_point,
+                    rotation,
+                    oblique_angle,
+                } => {
+                    buf.push(0);
+                    fp_point3(&mut buf, *def_point_1);
+                    fp_point3(&mut buf, *def_point_2);
+                    fp_point3(&mut buf, *dim_line_point);
+                    buf.extend_from_slice(&rotation.to_bits().to_le_bytes());
+                    buf.extend_from_slice(&oblique_angle.to_bits().to_le_bytes());
+                }
+                DimensionKind::Aligned {
+                    def_point_1,
+                    def_point_2,
+                    dim_line_point,
+                    oblique_angle,
+                } => {
+                    buf.push(1);
+                    fp_point3(&mut buf, *def_point_1);
+                    fp_point3(&mut buf, *def_point_2);
+                    fp_point3(&mut buf, *dim_line_point);
+                    buf.extend_from_slice(&oblique_angle.to_bits().to_le_bytes());
+                }
+                DimensionKind::Angular {
+                    line1_start,
+                    line1_end,
+                    line2_start,
+                    line2_end,
+                    arc_point,
+                } => {
+                    buf.push(2);
+                    fp_point3(&mut buf, *line1_start);
+                    fp_point3(&mut buf, *line1_end);
+                    fp_point3(&mut buf, *line2_start);
+                    fp_point3(&mut buf, *line2_end);
+                    fp_point3(&mut buf, *arc_point);
+                }
+                DimensionKind::Angular3P {
+                    vertex,
+                    point_1,
+                    point_2,
+                    arc_point,
+                } => {
+                    buf.push(3);
+                    fp_point3(&mut buf, *vertex);
+                    fp_point3(&mut buf, *point_1);
+                    fp_point3(&mut buf, *point_2);
+                    fp_point3(&mut buf, *arc_point);
+                }
+                DimensionKind::Diameter {
+                    chord_point_1,
+                    chord_point_2,
+                    leader_length,
+                } => {
+                    buf.push(4);
+                    fp_point3(&mut buf, *chord_point_1);
+                    fp_point3(&mut buf, *chord_point_2);
+                    buf.extend_from_slice(&leader_length.to_bits().to_le_bytes());
+                }
+                DimensionKind::Radius {
+                    center,
+                    chord_point,
+                    leader_length,
+                } => {
+                    buf.push(5);
+                    fp_point3(&mut buf, *center);
+                    fp_point3(&mut buf, *chord_point);
+                    buf.extend_from_slice(&leader_length.to_bits().to_le_bytes());
+                }
+                DimensionKind::Ordinate {
+                    feature_point,
+                    leader_end,
+                    is_x_datum,
+                    origin,
+                } => {
+                    buf.push(6);
+                    fp_point3(&mut buf, *feature_point);
+                    fp_point3(&mut buf, *leader_end);
+                    buf.push(u8::from(*is_x_datum));
+                    fp_point3(&mut buf, *origin);
+                }
+                DimensionKind::ArcLength {
+                    center,
+                    point_1,
+                    point_2,
+                    arc_point,
+                    is_partial,
+                } => {
+                    buf.push(7);
+                    fp_point3(&mut buf, *center);
+                    fp_point3(&mut buf, *point_1);
+                    fp_point3(&mut buf, *point_2);
+                    fp_point3(&mut buf, *arc_point);
+                    buf.push(u8::from(*is_partial));
+                }
+            }
+            if let Some(mp) = text_midpoint {
+                buf.push(1);
+                fp_point3(&mut buf, *mp);
+            } else {
+                buf.push(0);
+            }
+            fp_opt_u32(&mut buf, text_override.map(|s| s.0));
+            buf.extend_from_slice(&text_rotation.to_bits().to_le_bytes());
+            buf.push(*attachment_point);
+            if let Some(m) = actual_measurement {
+                buf.push(1);
+                buf.extend_from_slice(&m.to_bits().to_le_bytes());
+            } else {
+                buf.push(0);
+            }
+            fp_opt_u32(&mut buf, assoc_block_id.map(|b| b.0));
+            fp_opt_associative(&mut buf, associative.as_ref());
+        }
+        EntityGeometry::Viewport {
+            center,
+            width,
+            height,
+            view_center,
+            view_target,
+            view_direction,
+            view_height,
+            twist_angle,
+            lens_length,
+            front_clip_z,
+            back_clip_z,
+            viewport_number,
+            status_flags,
+            clip,
+            layer_overrides,
+        } => {
+            fp_point3(&mut buf, *center);
+            buf.extend_from_slice(&width.to_bits().to_le_bytes());
+            buf.extend_from_slice(&height.to_bits().to_le_bytes());
+            buf.extend_from_slice(&view_center[0].to_bits().to_le_bytes());
+            buf.extend_from_slice(&view_center[1].to_bits().to_le_bytes());
+            fp_point3(&mut buf, *view_target);
+            fp_point3(&mut buf, *view_direction);
+            buf.extend_from_slice(&view_height.to_bits().to_le_bytes());
+            buf.extend_from_slice(&twist_angle.to_bits().to_le_bytes());
+            buf.extend_from_slice(&lens_length.to_bits().to_le_bytes());
+            buf.extend_from_slice(&front_clip_z.to_bits().to_le_bytes());
+            buf.extend_from_slice(&back_clip_z.to_bits().to_le_bytes());
+            buf.extend_from_slice(&viewport_number.to_le_bytes());
+            buf.extend_from_slice(&status_flags.to_le_bytes());
+            match clip {
+                None => buf.push(0),
+                Some(ViewportClip::EntityRef(id)) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&id.0.to_le_bytes());
+                }
+                Some(ViewportClip::InlineLoop { vertices, bulges }) => {
+                    buf.push(2);
+                    buf.extend_from_slice(&(vertices.len() as u64).to_le_bytes());
+                    for &[x, y] in vertices {
+                        buf.extend_from_slice(&x.to_bits().to_le_bytes());
+                        buf.extend_from_slice(&y.to_bits().to_le_bytes());
+                    }
+                    buf.extend_from_slice(&(bulges.len() as u64).to_le_bytes());
+                    for &(idx, b) in bulges {
+                        buf.extend_from_slice(&idx.to_le_bytes());
+                        buf.extend_from_slice(&b.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            buf.extend_from_slice(&(layer_overrides.len() as u64).to_le_bytes());
+            for ovr in layer_overrides {
+                buf.extend_from_slice(&ovr.layer_id.0.to_le_bytes());
+                buf.push(u8::from(ovr.frozen));
+                fp_opt_color(&mut buf, ovr.color);
+                fp_opt_u32(&mut buf, ovr.linetype_id.map(|id| id.0));
+                if let Some(lw) = ovr.lineweight {
+                    buf.push(1);
+                    buf.extend_from_slice(&lw.to_le_bytes());
+                } else {
+                    buf.push(0);
+                }
+                if let Some(tr) = ovr.transparency {
+                    buf.push(1);
+                    buf.push(tr);
+                } else {
+                    buf.push(0);
+                }
+            }
+        }
+        EntityGeometry::Ray { origin, direction } | EntityGeometry::XLine { origin, direction } => {
+            fp_point3(&mut buf, *origin);
+            fp_point3(&mut buf, *direction);
+        }
+        EntityGeometry::Leader {
+            vertices,
+            dim_style_id,
+            overrides,
+            annotation_ref,
+            annotation_type,
+            arrowhead_enabled,
+            hookline_enabled,
+            hookline_positive_x,
+            spline_path,
+            horizontal_dir,
+            text_height,
+            text_width,
+            associative,
+            ..
+        } => {
+            buf.extend_from_slice(&(vertices.len() as u64).to_le_bytes());
+            for &v in vertices {
+                fp_point3(&mut buf, v);
+            }
+            buf.extend_from_slice(&dim_style_id.0.to_le_bytes());
+            let _ = overrides.encode_into(&mut buf);
+            if let Some(id) = annotation_ref {
+                buf.push(1);
+                buf.extend_from_slice(&id.0.to_le_bytes());
+            } else {
+                buf.push(0);
+            }
+            buf.push(*annotation_type);
+            buf.push(u8::from(*arrowhead_enabled));
+            buf.push(u8::from(*hookline_enabled));
+            buf.push(u8::from(*hookline_positive_x));
+            buf.push(u8::from(*spline_path));
+            fp_point3(&mut buf, *horizontal_dir);
+            buf.extend_from_slice(&text_height.to_bits().to_le_bytes());
+            buf.extend_from_slice(&text_width.to_bits().to_le_bytes());
+            fp_opt_associative(&mut buf, associative.as_ref());
+        }
+        EntityGeometry::MLeader {
+            style_id,
+            leader_clusters,
+            content,
+            scale,
+            leader_type,
+            enable_landing,
+            enable_dogleg,
+            associative,
+            ..
+        } => {
+            buf.extend_from_slice(&style_id.0.to_le_bytes());
+            buf.extend_from_slice(&(leader_clusters.len() as u64).to_le_bytes());
+            for cluster in leader_clusters {
+                fp_point3(&mut buf, cluster.landing_point);
+                fp_point3(&mut buf, cluster.dogleg_vector);
+                buf.extend_from_slice(&cluster.dogleg_length.to_bits().to_le_bytes());
+                buf.extend_from_slice(&(cluster.lines.len() as u64).to_le_bytes());
+                for line in &cluster.lines {
+                    buf.extend_from_slice(&(line.vertices.len() as u64).to_le_bytes());
+                    for &v in &line.vertices {
+                        fp_point3(&mut buf, v);
+                    }
+                }
+            }
+            match content {
+                MLeaderContent::None => buf.push(0),
+                MLeaderContent::MText {
+                    position,
+                    direction,
+                    text,
+                    text_style_id,
+                    text_height,
+                    width,
+                    rotation,
+                    attachment,
+                    color,
+                } => {
+                    buf.push(1);
+                    fp_point3(&mut buf, *position);
+                    fp_point3(&mut buf, *direction);
+                    buf.extend_from_slice(&text.0.to_le_bytes());
+                    buf.extend_from_slice(&text_style_id.0.to_le_bytes());
+                    buf.extend_from_slice(&text_height.to_bits().to_le_bytes());
+                    buf.extend_from_slice(&width.to_bits().to_le_bytes());
+                    buf.extend_from_slice(&rotation.to_bits().to_le_bytes());
+                    buf.push(*attachment);
+                    buf.extend_from_slice(&color.to_bytes());
+                }
+                MLeaderContent::Block {
+                    block_id,
+                    position,
+                    scale: b_scale,
+                    rotation,
+                    color,
+                    attributes,
+                } => {
+                    buf.push(2);
+                    buf.extend_from_slice(&block_id.0.to_le_bytes());
+                    fp_point3(&mut buf, *position);
+                    fp_point3(&mut buf, *b_scale);
+                    buf.extend_from_slice(&rotation.to_bits().to_le_bytes());
+                    buf.extend_from_slice(&color.to_bytes());
+                    buf.extend_from_slice(&(attributes.len() as u64).to_le_bytes());
+                    for &(tag, val) in attributes {
+                        buf.extend_from_slice(&tag.0.to_le_bytes());
+                        buf.extend_from_slice(&val.0.to_le_bytes());
+                    }
+                }
+            }
+            buf.extend_from_slice(&scale.to_bits().to_le_bytes());
+            buf.push(*leader_type);
+            buf.push(u8::from(*enable_landing));
+            buf.push(u8::from(*enable_dogleg));
+            fp_opt_associative(&mut buf, associative.as_ref());
+        }
+        EntityGeometry::Table {
+            style_id,
+            position,
+            direction,
+            rows,
+            cols,
+            row_heights,
+            col_widths,
+            flow_direction,
+            cells,
+            merges,
+            ..
+        } => {
+            buf.extend_from_slice(&style_id.0.to_le_bytes());
+            fp_point3(&mut buf, *position);
+            fp_point3(&mut buf, *direction);
+            buf.extend_from_slice(&rows.to_le_bytes());
+            buf.extend_from_slice(&cols.to_le_bytes());
+            for &h in row_heights {
+                buf.extend_from_slice(&h.to_bits().to_le_bytes());
+            }
+            for &w in col_widths {
+                buf.extend_from_slice(&w.to_bits().to_le_bytes());
+            }
+            buf.push(*flow_direction);
+            buf.extend_from_slice(&(cells.len() as u64).to_le_bytes());
+            for cell in cells {
+                buf.extend_from_slice(&cell.row.to_le_bytes());
+                buf.extend_from_slice(&cell.col.to_le_bytes());
+                match &cell.content {
+                    TableCellContent::Empty => buf.push(0),
+                    TableCellContent::Text(s) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&s.0.to_le_bytes());
+                    }
+                    TableCellContent::Block {
+                        block_id,
+                        scale,
+                        rotation,
+                        auto_fit,
+                    } => {
+                        buf.push(2);
+                        buf.extend_from_slice(&block_id.0.to_le_bytes());
+                        buf.extend_from_slice(&scale.to_bits().to_le_bytes());
+                        buf.extend_from_slice(&rotation.to_bits().to_le_bytes());
+                        buf.push(u8::from(*auto_fit));
+                    }
+                }
+                fp_opt_u32(&mut buf, cell.text_style_id.map(|s| s.0));
+                if let Some(h) = cell.text_height {
+                    buf.push(1);
+                    buf.extend_from_slice(&h.to_bits().to_le_bytes());
+                } else {
+                    buf.push(0);
+                }
+                fp_opt_color(&mut buf, cell.text_color);
+                fp_opt_color(&mut buf, cell.background_color);
+                buf.push(cell.alignment);
+                buf.extend_from_slice(&cell.rotation.to_bits().to_le_bytes());
+                if let Some(m) = cell.margins {
+                    buf.push(1);
+                    buf.extend_from_slice(&m[0].to_bits().to_le_bytes());
+                    buf.extend_from_slice(&m[1].to_bits().to_le_bytes());
+                } else {
+                    buf.push(0);
+                }
+                buf.push(cell.border_mask);
+                fp_opt_color(&mut buf, cell.border_color);
+                if let Some(lw) = cell.border_lineweight {
+                    buf.push(1);
+                    buf.extend_from_slice(&lw.to_le_bytes());
+                } else {
+                    buf.push(0);
+                }
+            }
+            buf.extend_from_slice(&(merges.len() as u64).to_le_bytes());
+            for m in merges {
+                buf.extend_from_slice(&m.top_row.to_le_bytes());
+                buf.extend_from_slice(&m.bottom_row.to_le_bytes());
+                buf.extend_from_slice(&m.left_col.to_le_bytes());
+                buf.extend_from_slice(&m.right_col.to_le_bytes());
+            }
         }
     }
 
@@ -1598,8 +3289,424 @@ fn encode_tile_entities_borrowed<T: core::borrow::Borrow<Entity>>(
                 descriptors.extend_from_slice(&row_spacing.to_le_bytes());
                 descriptors.extend_from_slice(&col_spacing.to_le_bytes());
             }
+            EntityGeometry::Dimension {
+                dim_style_id,
+                overrides,
+                kind,
+                text_midpoint,
+                text_override,
+                text_rotation,
+                attachment_point,
+                actual_measurement,
+                assoc_block_id,
+                associative,
+                ..
+            } => {
+                descriptors.extend_from_slice(&dim_style_id.0.to_le_bytes());
+                overrides.encode_into(&mut descriptors)?;
+                match kind {
+                    DimensionKind::Linear {
+                        def_point_1,
+                        def_point_2,
+                        dim_line_point,
+                        rotation,
+                        oblique_angle,
+                    } => {
+                        descriptors.push(0);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *def_point_1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *def_point_2);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *dim_line_point);
+                        descriptors.extend_from_slice(&rotation.to_le_bytes());
+                        descriptors.extend_from_slice(&oblique_angle.to_le_bytes());
+                    }
+                    DimensionKind::Aligned {
+                        def_point_1,
+                        def_point_2,
+                        dim_line_point,
+                        oblique_angle,
+                    } => {
+                        descriptors.push(1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *def_point_1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *def_point_2);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *dim_line_point);
+                        descriptors.extend_from_slice(&oblique_angle.to_le_bytes());
+                    }
+                    DimensionKind::Angular {
+                        line1_start,
+                        line1_end,
+                        line2_start,
+                        line2_end,
+                        arc_point,
+                    } => {
+                        descriptors.push(2);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *line1_start);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *line1_end);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *line2_start);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *line2_end);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *arc_point);
+                    }
+                    DimensionKind::Angular3P {
+                        vertex,
+                        point_1,
+                        point_2,
+                        arc_point,
+                    } => {
+                        descriptors.push(3);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *vertex);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *point_1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *point_2);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *arc_point);
+                    }
+                    DimensionKind::Diameter {
+                        chord_point_1,
+                        chord_point_2,
+                        leader_length,
+                    } => {
+                        descriptors.push(4);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *chord_point_1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *chord_point_2);
+                        descriptors.extend_from_slice(&leader_length.to_le_bytes());
+                    }
+                    DimensionKind::Radius {
+                        center,
+                        chord_point,
+                        leader_length,
+                    } => {
+                        descriptors.push(5);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *center);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *chord_point);
+                        descriptors.extend_from_slice(&leader_length.to_le_bytes());
+                    }
+                    DimensionKind::Ordinate {
+                        feature_point,
+                        leader_end,
+                        is_x_datum,
+                        origin,
+                    } => {
+                        descriptors.push(6);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *feature_point);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *leader_end);
+                        descriptors.push(u8::from(*is_x_datum));
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *origin);
+                    }
+                    DimensionKind::ArcLength {
+                        center,
+                        point_1,
+                        point_2,
+                        arc_point,
+                        is_partial,
+                    } => {
+                        descriptors.push(7);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *center);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *point_1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *point_2);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *arc_point);
+                        descriptors.push(u8::from(*is_partial));
+                    }
+                }
+                if let Some(mp) = text_midpoint {
+                    descriptors.push(1);
+                    push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *mp);
+                } else {
+                    descriptors.push(0);
+                }
+                write_opt_u32_desc(&mut descriptors, text_override.map(|s| s.0));
+                descriptors.extend_from_slice(&text_rotation.to_le_bytes());
+                descriptors.push(*attachment_point);
+                if let Some(m) = actual_measurement {
+                    descriptors.push(1);
+                    descriptors.extend_from_slice(&m.to_le_bytes());
+                } else {
+                    descriptors.push(0);
+                }
+                write_opt_u32_desc(&mut descriptors, assoc_block_id.map(|b| b.0));
+                encode_opt_associative(&mut descriptors, associative.as_ref())?;
+            }
+            EntityGeometry::Viewport {
+                center,
+                width,
+                height,
+                view_center,
+                view_target,
+                view_direction,
+                view_height,
+                twist_angle,
+                lens_length,
+                front_clip_z,
+                back_clip_z,
+                viewport_number,
+                status_flags,
+                clip,
+                layer_overrides,
+            } => {
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *center);
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *view_target);
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *view_direction);
+                descriptors.extend_from_slice(&width.to_le_bytes());
+                descriptors.extend_from_slice(&height.to_le_bytes());
+                descriptors.extend_from_slice(&view_center[0].to_le_bytes());
+                descriptors.extend_from_slice(&view_center[1].to_le_bytes());
+                descriptors.extend_from_slice(&view_height.to_le_bytes());
+                descriptors.extend_from_slice(&twist_angle.to_le_bytes());
+                descriptors.extend_from_slice(&lens_length.to_le_bytes());
+                descriptors.extend_from_slice(&front_clip_z.to_le_bytes());
+                descriptors.extend_from_slice(&back_clip_z.to_le_bytes());
+                descriptors.extend_from_slice(&viewport_number.to_le_bytes());
+                descriptors.extend_from_slice(&status_flags.to_le_bytes());
+                match clip {
+                    None => descriptors.push(0),
+                    Some(ViewportClip::EntityRef(id)) => {
+                        descriptors.push(1);
+                        descriptors.extend_from_slice(&id.0.to_le_bytes());
+                    }
+                    Some(ViewportClip::InlineLoop { vertices, bulges }) => {
+                        descriptors.push(2);
+                        push_u32(&mut descriptors, vertices.len())?;
+                        for &[x, y] in vertices {
+                            xs_2d.push(x);
+                            ys_2d.push(y);
+                        }
+                        push_u32(&mut descriptors, bulges.len())?;
+                        for &(v_idx, b) in bulges {
+                            descriptors.extend_from_slice(&v_idx.to_le_bytes());
+                            descriptors.extend_from_slice(&b.to_le_bytes());
+                        }
+                    }
+                }
+                push_u32(&mut descriptors, layer_overrides.len())?;
+                for ovr in layer_overrides {
+                    descriptors.extend_from_slice(&ovr.layer_id.0.to_le_bytes());
+                    descriptors.push(u8::from(ovr.frozen));
+                    write_opt_color_desc(&mut descriptors, ovr.color);
+                    write_opt_u32_desc(&mut descriptors, ovr.linetype_id.map(|id| id.0));
+                    if let Some(lw) = ovr.lineweight {
+                        descriptors.push(1);
+                        descriptors.extend_from_slice(&lw.to_le_bytes());
+                    } else {
+                        descriptors.push(0);
+                    }
+                    if let Some(tr) = ovr.transparency {
+                        descriptors.push(1);
+                        descriptors.push(tr);
+                    } else {
+                        descriptors.push(0);
+                    }
+                }
+            }
+            EntityGeometry::Ray { origin, direction }
+            | EntityGeometry::XLine { origin, direction } => {
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *origin);
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *direction);
+            }
+            EntityGeometry::Leader {
+                vertices,
+                dim_style_id,
+                overrides,
+                annotation_ref,
+                annotation_type,
+                arrowhead_enabled,
+                hookline_enabled,
+                hookline_positive_x,
+                spline_path,
+                horizontal_dir,
+                text_height,
+                text_width,
+                associative,
+                ..
+            } => {
+                push_u32(&mut descriptors, vertices.len())?;
+                for &v in vertices {
+                    push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, v);
+                }
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *horizontal_dir);
+                descriptors.extend_from_slice(&dim_style_id.0.to_le_bytes());
+                overrides.encode_into(&mut descriptors)?;
+                if let Some(id) = annotation_ref {
+                    descriptors.push(1);
+                    descriptors.extend_from_slice(&id.0.to_le_bytes());
+                } else {
+                    descriptors.push(0);
+                }
+                descriptors.push(*annotation_type);
+                descriptors.push(u8::from(*arrowhead_enabled));
+                descriptors.push(u8::from(*hookline_enabled));
+                descriptors.push(u8::from(*hookline_positive_x));
+                descriptors.push(u8::from(*spline_path));
+                descriptors.extend_from_slice(&text_height.to_le_bytes());
+                descriptors.extend_from_slice(&text_width.to_le_bytes());
+                encode_opt_associative(&mut descriptors, associative.as_ref())?;
+            }
+            EntityGeometry::MLeader {
+                style_id,
+                leader_clusters,
+                content,
+                scale,
+                leader_type,
+                enable_landing,
+                enable_dogleg,
+                associative,
+                ..
+            } => {
+                descriptors.extend_from_slice(&style_id.0.to_le_bytes());
+                push_u32(&mut descriptors, leader_clusters.len())?;
+                for cluster in leader_clusters {
+                    push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, cluster.landing_point);
+                    push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, cluster.dogleg_vector);
+                    descriptors.extend_from_slice(&cluster.dogleg_length.to_le_bytes());
+                    push_u32(&mut descriptors, cluster.lines.len())?;
+                    for line in &cluster.lines {
+                        push_u32(&mut descriptors, line.vertices.len())?;
+                        for &v in &line.vertices {
+                            push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, v);
+                        }
+                    }
+                }
+                match content {
+                    MLeaderContent::None => descriptors.push(0),
+                    MLeaderContent::MText {
+                        position,
+                        direction,
+                        text,
+                        text_style_id,
+                        text_height,
+                        width,
+                        rotation,
+                        attachment,
+                        color,
+                    } => {
+                        descriptors.push(1);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *position);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *direction);
+                        descriptors.extend_from_slice(&text.0.to_le_bytes());
+                        descriptors.extend_from_slice(&text_style_id.0.to_le_bytes());
+                        descriptors.extend_from_slice(&text_height.to_le_bytes());
+                        descriptors.extend_from_slice(&width.to_le_bytes());
+                        descriptors.extend_from_slice(&rotation.to_le_bytes());
+                        descriptors.push(*attachment);
+                        descriptors.extend_from_slice(&color.to_bytes());
+                    }
+                    MLeaderContent::Block {
+                        block_id,
+                        position,
+                        scale: b_scale,
+                        rotation,
+                        color,
+                        attributes,
+                    } => {
+                        descriptors.push(2);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *position);
+                        push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *b_scale);
+                        descriptors.extend_from_slice(&block_id.0.to_le_bytes());
+                        descriptors.extend_from_slice(&rotation.to_le_bytes());
+                        descriptors.extend_from_slice(&color.to_bytes());
+                        push_u32(&mut descriptors, attributes.len())?;
+                        for &(tag, val) in attributes {
+                            descriptors.extend_from_slice(&tag.0.to_le_bytes());
+                            descriptors.extend_from_slice(&val.0.to_le_bytes());
+                        }
+                    }
+                }
+                descriptors.extend_from_slice(&scale.to_le_bytes());
+                descriptors.push(*leader_type);
+                descriptors.push(u8::from(*enable_landing));
+                descriptors.push(u8::from(*enable_dogleg));
+                encode_opt_associative(&mut descriptors, associative.as_ref())?;
+            }
+            EntityGeometry::Table {
+                style_id,
+                position,
+                direction,
+                rows,
+                cols,
+                row_heights,
+                col_widths,
+                flow_direction,
+                cells,
+                merges,
+                ..
+            } => {
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *position);
+                push_point3(&mut xs_3d, &mut ys_3d, &mut zs_3d, *direction);
+                descriptors.extend_from_slice(&style_id.0.to_le_bytes());
+                descriptors.extend_from_slice(&rows.to_le_bytes());
+                descriptors.extend_from_slice(&cols.to_le_bytes());
+                for &h in row_heights {
+                    descriptors.extend_from_slice(&h.to_le_bytes());
+                }
+                for &w in col_widths {
+                    descriptors.extend_from_slice(&w.to_le_bytes());
+                }
+                descriptors.push(*flow_direction);
+                push_u32(&mut descriptors, cells.len())?;
+                for cell in cells {
+                    descriptors.extend_from_slice(&cell.row.to_le_bytes());
+                    descriptors.extend_from_slice(&cell.col.to_le_bytes());
+                    match &cell.content {
+                        TableCellContent::Empty => descriptors.push(0),
+                        TableCellContent::Text(s) => {
+                            descriptors.push(1);
+                            descriptors.extend_from_slice(&s.0.to_le_bytes());
+                        }
+                        TableCellContent::Block {
+                            block_id,
+                            scale,
+                            rotation,
+                            auto_fit,
+                        } => {
+                            descriptors.push(2);
+                            descriptors.extend_from_slice(&block_id.0.to_le_bytes());
+                            descriptors.extend_from_slice(&scale.to_le_bytes());
+                            descriptors.extend_from_slice(&rotation.to_le_bytes());
+                            descriptors.push(u8::from(*auto_fit));
+                        }
+                    }
+                    write_opt_u32_desc(&mut descriptors, cell.text_style_id.map(|s| s.0));
+                    if let Some(h) = cell.text_height {
+                        descriptors.push(1);
+                        descriptors.extend_from_slice(&h.to_le_bytes());
+                    } else {
+                        descriptors.push(0);
+                    }
+                    write_opt_color_desc(&mut descriptors, cell.text_color);
+                    write_opt_color_desc(&mut descriptors, cell.background_color);
+                    descriptors.push(cell.alignment);
+                    descriptors.extend_from_slice(&cell.rotation.to_le_bytes());
+                    if let Some(m) = cell.margins {
+                        descriptors.push(1);
+                        descriptors.extend_from_slice(&m[0].to_le_bytes());
+                        descriptors.extend_from_slice(&m[1].to_le_bytes());
+                    } else {
+                        descriptors.push(0);
+                    }
+                    descriptors.push(cell.border_mask);
+                    write_opt_color_desc(&mut descriptors, cell.border_color);
+                    if let Some(lw) = cell.border_lineweight {
+                        descriptors.push(1);
+                        descriptors.extend_from_slice(&lw.to_le_bytes());
+                    } else {
+                        descriptors.push(0);
+                    }
+                }
+                push_u32(&mut descriptors, merges.len())?;
+                for m in merges {
+                    descriptors.extend_from_slice(&m.top_row.to_le_bytes());
+                    descriptors.extend_from_slice(&m.bottom_row.to_le_bytes());
+                    descriptors.extend_from_slice(&m.left_col.to_le_bytes());
+                    descriptors.extend_from_slice(&m.right_col.to_le_bytes());
+                }
+            }
         }
     }
+
+    let needs_v2 = entities.iter().any(|item| {
+        let e = item.borrow();
+        e.geometry.kind().is_v02() || (e.common.flags & ENTITY_FLAG_STALE_ASSOCIATIVITY) != 0
+    });
+    let tile_version = if needs_v2 {
+        ENTITY_TILE_VERSION_V2
+    } else {
+        ENTITY_TILE_VERSION_V1
+    };
 
     let count_2d = u32::try_from(xs_2d.len())
         .map_err(|_| Error::InvalidData("tile 2D vertex count exceeds u32"))?;
@@ -1609,7 +3716,7 @@ fn encode_tile_entities_borrowed<T: core::borrow::Borrow<Entity>>(
     // Assemble final SoA buffer.
     let mut out = Vec::new();
     out.extend_from_slice(&ENTITY_TILE_MAGIC);
-    out.extend_from_slice(&ENTITY_TILE_VERSION.to_le_bytes());
+    out.extend_from_slice(&tile_version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&entity_count.to_le_bytes());
 
@@ -1721,7 +3828,8 @@ pub fn decode_tile_entities(
     if cursor.read_exact::<4>()? != ENTITY_TILE_MAGIC {
         return Err(Error::InvalidData("invalid entity tile magic"));
     }
-    if cursor.read_u16()? != ENTITY_TILE_VERSION {
+    let tile_version = cursor.read_u16()?;
+    if tile_version != ENTITY_TILE_VERSION_V1 && tile_version != ENTITY_TILE_VERSION_V2 {
         return Err(Error::InvalidData("unsupported entity tile version"));
     }
     let _reserved = cursor.read_u16()?;
@@ -1750,11 +3858,23 @@ pub fn decode_tile_entities(
     }
     let mut flags_col = try_vec_with_capacity::<u16>(entity_count)?;
     for _ in 0..entity_count {
-        flags_col.push(cursor.read_u16()?);
+        let f = cursor.read_u16()?;
+        if tile_version == ENTITY_TILE_VERSION_V1 && (f & ENTITY_FLAG_STALE_ASSOCIATIVITY) != 0 {
+            return Err(Error::InvalidData(
+                "v0.2 stale associativity flag present in CTIL v1 tile",
+            ));
+        }
+        flags_col.push(f);
     }
     let mut kinds = try_vec_with_capacity::<EntityKind>(entity_count)?;
     for _ in 0..entity_count {
-        kinds.push(EntityKind::from_u8(cursor.read_u8()?)?);
+        let k = EntityKind::from_u8(cursor.read_u8()?)?;
+        if tile_version == ENTITY_TILE_VERSION_V1 && k.is_v02() {
+            return Err(Error::InvalidData(
+                "v0.2 entity kind present in CTIL v1 tile",
+            ));
+        }
+        kinds.push(k);
     }
 
     let mut commons = try_vec_with_capacity::<CommonProps>(entity_count)?;
@@ -2133,6 +4253,522 @@ pub fn decode_tile_entities(
                     extrusion,
                 }
             }
+            EntityKind::Dimension => {
+                let dim_style_id = DimStyleId(dcur.read_u32()?);
+                let overrides = DimStyleOverrides::decode_from_slice(dcur.bytes, &mut dcur.pos)?;
+                let kind_tag = dcur.read_u8()?;
+                let dim_kind = match kind_tag {
+                    0 => {
+                        let def_point_1 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let def_point_2 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let dim_line_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let rotation = dcur.read_finite_f64("dimension.rotation")?;
+                        let oblique_angle = dcur.read_finite_f64("dimension.oblique_angle")?;
+                        DimensionKind::Linear {
+                            def_point_1,
+                            def_point_2,
+                            dim_line_point,
+                            rotation,
+                            oblique_angle,
+                        }
+                    }
+                    1 => {
+                        let def_point_1 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let def_point_2 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let dim_line_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let oblique_angle = dcur.read_finite_f64("dimension.oblique_angle")?;
+                        DimensionKind::Aligned {
+                            def_point_1,
+                            def_point_2,
+                            dim_line_point,
+                            oblique_angle,
+                        }
+                    }
+                    2 => {
+                        let line1_start = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let line1_end = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let line2_start = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let line2_end = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let arc_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        DimensionKind::Angular {
+                            line1_start,
+                            line1_end,
+                            line2_start,
+                            line2_end,
+                            arc_point,
+                        }
+                    }
+                    3 => {
+                        let vertex = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let point_1 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let point_2 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let arc_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        DimensionKind::Angular3P {
+                            vertex,
+                            point_1,
+                            point_2,
+                            arc_point,
+                        }
+                    }
+                    4 => {
+                        let chord_point_1 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let chord_point_2 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let leader_length = dcur.read_finite_f64("dimension.leader_length")?;
+                        DimensionKind::Diameter {
+                            chord_point_1,
+                            chord_point_2,
+                            leader_length,
+                        }
+                    }
+                    5 => {
+                        let center = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let chord_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let leader_length = dcur.read_finite_f64("dimension.leader_length")?;
+                        DimensionKind::Radius {
+                            center,
+                            chord_point,
+                            leader_length,
+                        }
+                    }
+                    6 => {
+                        let feature_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let leader_end = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let is_x_datum = read_bool(&mut dcur, "dimension.is_x_datum")?;
+                        let origin = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        DimensionKind::Ordinate {
+                            feature_point,
+                            leader_end,
+                            is_x_datum,
+                            origin,
+                        }
+                    }
+                    7 => {
+                        let center = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let point_1 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let point_2 = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let arc_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let is_partial = read_bool(&mut dcur, "dimension.is_partial")?;
+                        DimensionKind::ArcLength {
+                            center,
+                            point_1,
+                            point_2,
+                            arc_point,
+                            is_partial,
+                        }
+                    }
+                    _ => return Err(Error::InvalidData("unknown DimensionKind tag")),
+                };
+                let text_midpoint = if read_bool(&mut dcur, "dimension.has_text_midpoint")? {
+                    Some(take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?)
+                } else {
+                    None
+                };
+                let text_override = read_opt_u32_desc(&mut dcur)?.map(StringId);
+                let text_rotation = dcur.read_finite_f64("dimension.text_rotation")?;
+                let attachment_point = dcur.read_u8()?;
+                let actual_measurement =
+                    if read_bool(&mut dcur, "dimension.has_actual_measurement")? {
+                        Some(dcur.read_finite_f64("dimension.actual_measurement")?)
+                    } else {
+                        None
+                    };
+                let assoc_block_id = read_opt_u32_desc(&mut dcur)?.map(BlockId);
+                let associative = decode_opt_associative(&mut dcur, budget)?;
+                EntityGeometry::Dimension {
+                    dim_style_id,
+                    overrides,
+                    kind: dim_kind,
+                    text_midpoint,
+                    text_override,
+                    text_rotation,
+                    attachment_point,
+                    actual_measurement,
+                    assoc_block_id,
+                    associative,
+                    extrusion,
+                }
+            }
+            EntityKind::Viewport => {
+                let center = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let view_target = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let view_direction = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let width = dcur.read_finite_f64("viewport.width")?;
+                let height = dcur.read_finite_f64("viewport.height")?;
+                let vc_x = dcur.read_finite_f64("viewport.view_center.x")?;
+                let vc_y = dcur.read_finite_f64("viewport.view_center.y")?;
+                let view_height = dcur.read_finite_f64("viewport.view_height")?;
+                let twist_angle = dcur.read_finite_f64("viewport.twist_angle")?;
+                let lens_length = dcur.read_finite_f64("viewport.lens_length")?;
+                let front_clip_z = dcur.read_finite_f64("viewport.front_clip_z")?;
+                let back_clip_z = dcur.read_finite_f64("viewport.back_clip_z")?;
+                let viewport_number = dcur.read_i16()?;
+                let status_flags = dcur.read_u32()?;
+                let clip = match dcur.read_u8()? {
+                    0 => None,
+                    1 => Some(ViewportClip::EntityRef(EntityId::new(dcur.read_u64()?)?)),
+                    2 => {
+                        let v_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                        let vertices = take_points_2d(&xs_2d, &ys_2d, &mut pos_2d, v_count)?;
+                        let b_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                        if b_count > v_count {
+                            return Err(Error::InvalidData(
+                                "viewport clip bulge count exceeds vertices",
+                            ));
+                        }
+                        budget.pay(b_count as u64)?;
+                        let mut bulges = try_vec_with_capacity::<(u32, f64)>(b_count)?;
+                        for _ in 0..b_count {
+                            let idx = dcur.read_u32()?;
+                            let b = dcur.read_finite_f64("viewport.clip.bulge")?;
+                            bulges.push((idx, b));
+                        }
+                        Some(ViewportClip::InlineLoop { vertices, bulges })
+                    }
+                    _ => return Err(Error::InvalidData("unknown ViewportClip tag")),
+                };
+                let ovr_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                if ovr_count > MAX_VIEWPORT_LAYER_OVERRIDES {
+                    return Err(Error::BudgetExceeded {
+                        resource: "viewport_layer_overrides",
+                        limit: MAX_VIEWPORT_LAYER_OVERRIDES as u64,
+                        requested: ovr_count as u64,
+                    });
+                }
+                budget.pay(ovr_count as u64)?;
+                let mut layer_overrides =
+                    try_vec_with_capacity::<ViewportLayerOverride>(ovr_count)?;
+                for _ in 0..ovr_count {
+                    let layer_id = LayerId(dcur.read_u32()?);
+                    let frozen = read_bool(&mut dcur, "viewport.layer_override.frozen")?;
+                    let color = read_opt_color_desc(&mut dcur)?;
+                    let linetype_id = read_opt_u32_desc(&mut dcur)?.map(LinetypeId);
+                    let lineweight = if read_bool(&mut dcur, "viewport.layer_override.has_lw")? {
+                        Some(dcur.read_i16()?)
+                    } else {
+                        None
+                    };
+                    let transparency = if read_bool(&mut dcur, "viewport.layer_override.has_tr")? {
+                        Some(dcur.read_u8()?)
+                    } else {
+                        None
+                    };
+                    layer_overrides.push(ViewportLayerOverride {
+                        layer_id,
+                        frozen,
+                        color,
+                        linetype_id,
+                        lineweight,
+                        transparency,
+                    });
+                }
+                EntityGeometry::Viewport {
+                    center,
+                    width,
+                    height,
+                    view_center: [vc_x, vc_y],
+                    view_target,
+                    view_direction,
+                    view_height,
+                    twist_angle,
+                    lens_length,
+                    front_clip_z,
+                    back_clip_z,
+                    viewport_number,
+                    status_flags,
+                    clip,
+                    layer_overrides,
+                }
+            }
+            EntityKind::Ray => {
+                let origin = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let direction = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                EntityGeometry::Ray { origin, direction }
+            }
+            EntityKind::XLine => {
+                let origin = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let direction = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                EntityGeometry::XLine { origin, direction }
+            }
+            EntityKind::Leader => {
+                let v_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                let vertices = take_points_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d, v_count)?;
+                let horizontal_dir = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let dim_style_id = DimStyleId(dcur.read_u32()?);
+                let overrides = DimStyleOverrides::decode_from_slice(dcur.bytes, &mut dcur.pos)?;
+                let annotation_ref = if read_bool(&mut dcur, "leader.has_annotation_ref")? {
+                    Some(EntityId::new(dcur.read_u64()?)?)
+                } else {
+                    None
+                };
+                let annotation_type = dcur.read_u8()?;
+                let arrowhead_enabled = read_bool(&mut dcur, "leader.arrowhead_enabled")?;
+                let hookline_enabled = read_bool(&mut dcur, "leader.hookline_enabled")?;
+                let hookline_positive_x = read_bool(&mut dcur, "leader.hookline_positive_x")?;
+                let spline_path = read_bool(&mut dcur, "leader.spline_path")?;
+                let text_height = dcur.read_finite_f64("leader.text_height")?;
+                let text_width = dcur.read_finite_f64("leader.text_width")?;
+                let associative = decode_opt_associative(&mut dcur, budget)?;
+                EntityGeometry::Leader {
+                    vertices,
+                    dim_style_id,
+                    overrides,
+                    annotation_ref,
+                    annotation_type,
+                    arrowhead_enabled,
+                    hookline_enabled,
+                    hookline_positive_x,
+                    spline_path,
+                    horizontal_dir,
+                    text_height,
+                    text_width,
+                    associative,
+                    extrusion,
+                }
+            }
+            EntityKind::MLeader => {
+                let style_id = MLeaderStyleId(dcur.read_u32()?);
+                let cluster_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                if cluster_count > MAX_MLEADER_CLUSTERS {
+                    return Err(Error::BudgetExceeded {
+                        resource: "mleader_clusters",
+                        limit: MAX_MLEADER_CLUSTERS as u64,
+                        requested: cluster_count as u64,
+                    });
+                }
+                budget.pay(cluster_count as u64)?;
+                let mut leader_clusters = try_vec_with_capacity::<MLeaderCluster>(cluster_count)?;
+                for _ in 0..cluster_count {
+                    let landing_point = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                    let dogleg_vector = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                    let dogleg_length = dcur.read_finite_f64("mleader.dogleg_length")?;
+                    let line_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                    if line_count > MAX_MLEADER_LINES {
+                        return Err(Error::BudgetExceeded {
+                            resource: "mleader_lines",
+                            limit: MAX_MLEADER_LINES as u64,
+                            requested: line_count as u64,
+                        });
+                    }
+                    budget.pay(line_count as u64)?;
+                    let mut lines = try_vec_with_capacity::<MLeaderLine>(line_count)?;
+                    for _ in 0..line_count {
+                        let v_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                        let vertices =
+                            take_points_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d, v_count)?;
+                        lines.push(MLeaderLine { vertices });
+                    }
+                    leader_clusters.push(MLeaderCluster {
+                        landing_point,
+                        dogleg_vector,
+                        dogleg_length,
+                        lines,
+                    });
+                }
+                let content = match dcur.read_u8()? {
+                    0 => MLeaderContent::None,
+                    1 => {
+                        let position = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let direction = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let text = StringId(dcur.read_u32()?);
+                        let text_style_id = TextStyleId(dcur.read_u32()?);
+                        let text_height = dcur.read_finite_f64("mleader.mtext.text_height")?;
+                        let width = dcur.read_finite_f64("mleader.mtext.width")?;
+                        let rotation = dcur.read_finite_f64("mleader.mtext.rotation")?;
+                        let attachment = dcur.read_u8()?;
+                        let color = Color::from_bytes(dcur.read_exact::<4>()?)?;
+                        MLeaderContent::MText {
+                            position,
+                            direction,
+                            text,
+                            text_style_id,
+                            text_height,
+                            width,
+                            rotation,
+                            attachment,
+                            color,
+                        }
+                    }
+                    2 => {
+                        let position = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let b_scale = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                        let block_id = BlockId(dcur.read_u32()?);
+                        let rotation = dcur.read_finite_f64("mleader.block.rotation")?;
+                        let color = Color::from_bytes(dcur.read_exact::<4>()?)?;
+                        let attr_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                        if attr_count > MAX_MLEADER_ATTRIBUTES {
+                            return Err(Error::BudgetExceeded {
+                                resource: "mleader_attributes",
+                                limit: MAX_MLEADER_ATTRIBUTES as u64,
+                                requested: attr_count as u64,
+                            });
+                        }
+                        budget.pay(attr_count as u64)?;
+                        let mut attributes =
+                            try_vec_with_capacity::<(StringId, StringId)>(attr_count)?;
+                        for _ in 0..attr_count {
+                            let tag = StringId(dcur.read_u32()?);
+                            let val = StringId(dcur.read_u32()?);
+                            attributes.push((tag, val));
+                        }
+                        MLeaderContent::Block {
+                            block_id,
+                            position,
+                            scale: b_scale,
+                            rotation,
+                            color,
+                            attributes,
+                        }
+                    }
+                    _ => return Err(Error::InvalidData("unknown MLeaderContent tag")),
+                };
+                let scale = dcur.read_finite_f64("mleader.scale")?;
+                let leader_type = dcur.read_u8()?;
+                let enable_landing = read_bool(&mut dcur, "mleader.enable_landing")?;
+                let enable_dogleg = read_bool(&mut dcur, "mleader.enable_dogleg")?;
+                let associative = decode_opt_associative(&mut dcur, budget)?;
+                EntityGeometry::MLeader {
+                    style_id,
+                    leader_clusters,
+                    content,
+                    scale,
+                    leader_type,
+                    enable_landing,
+                    enable_dogleg,
+                    associative,
+                    extrusion,
+                }
+            }
+            EntityKind::Table => {
+                let position = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let direction = take_point_3d(&xs_3d, &ys_3d, &zs_3d, &mut pos_3d)?;
+                let style_id = TableStyleId(dcur.read_u32()?);
+                let rows = dcur.read_u32()?;
+                let cols = dcur.read_u32()?;
+                if rows == 0 || cols == 0 {
+                    return Err(Error::InvalidData("table rows and cols must be >= 1"));
+                }
+                let total_cells = u64::from(rows).saturating_mul(u64::from(cols));
+                if total_cells > MAX_TABLE_CELLS {
+                    return Err(Error::BudgetExceeded {
+                        resource: "table_cells",
+                        limit: MAX_TABLE_CELLS,
+                        requested: total_cells,
+                    });
+                }
+                let rows_usize = try_u64_to_usize(u64::from(rows))?;
+                let cols_usize = try_u64_to_usize(u64::from(cols))?;
+                budget.pay(u64::from(rows).saturating_add(u64::from(cols)))?;
+                let mut row_heights = try_vec_with_capacity::<f64>(rows_usize)?;
+                for _ in 0..rows_usize {
+                    row_heights.push(dcur.read_finite_f64("table.row_height")?);
+                }
+                let mut col_widths = try_vec_with_capacity::<f64>(cols_usize)?;
+                for _ in 0..cols_usize {
+                    col_widths.push(dcur.read_finite_f64("table.col_width")?);
+                }
+                let flow_direction = dcur.read_u8()?;
+                let cell_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                if (cell_count as u64) > total_cells {
+                    return Err(Error::InvalidData("table cells count exceeds rows * cols"));
+                }
+                budget.pay(cell_count as u64)?;
+                let mut cells = try_vec_with_capacity::<TableCell>(cell_count)?;
+                for _ in 0..cell_count {
+                    let row = dcur.read_u32()?;
+                    let col = dcur.read_u32()?;
+                    let content = match dcur.read_u8()? {
+                        0 => TableCellContent::Empty,
+                        1 => TableCellContent::Text(StringId(dcur.read_u32()?)),
+                        2 => {
+                            let block_id = BlockId(dcur.read_u32()?);
+                            let scale = dcur.read_finite_f64("table.cell.block.scale")?;
+                            let rotation = dcur.read_finite_f64("table.cell.block.rotation")?;
+                            let auto_fit = read_bool(&mut dcur, "table.cell.block.auto_fit")?;
+                            TableCellContent::Block {
+                                block_id,
+                                scale,
+                                rotation,
+                                auto_fit,
+                            }
+                        }
+                        _ => return Err(Error::InvalidData("unknown TableCellContent tag")),
+                    };
+                    let text_style_id = read_opt_u32_desc(&mut dcur)?.map(TextStyleId);
+                    let text_height = if read_bool(&mut dcur, "table.cell.has_text_height")? {
+                        Some(dcur.read_finite_f64("table.cell.text_height")?)
+                    } else {
+                        None
+                    };
+                    let text_color = read_opt_color_desc(&mut dcur)?;
+                    let background_color = read_opt_color_desc(&mut dcur)?;
+                    let alignment = dcur.read_u8()?;
+                    let rotation = dcur.read_finite_f64("table.cell.rotation")?;
+                    let margins = if read_bool(&mut dcur, "table.cell.has_margins")? {
+                        let h = dcur.read_finite_f64("table.cell.margins.h")?;
+                        let v = dcur.read_finite_f64("table.cell.margins.v")?;
+                        Some([h, v])
+                    } else {
+                        None
+                    };
+                    let border_mask = dcur.read_u8()?;
+                    let border_color = read_opt_color_desc(&mut dcur)?;
+                    let border_lineweight = if read_bool(&mut dcur, "table.cell.has_border_lw")? {
+                        Some(dcur.read_i16()?)
+                    } else {
+                        None
+                    };
+                    cells.push(TableCell {
+                        row,
+                        col,
+                        content,
+                        text_style_id,
+                        text_height,
+                        text_color,
+                        background_color,
+                        alignment,
+                        rotation,
+                        margins,
+                        border_mask,
+                        border_color,
+                        border_lineweight,
+                    });
+                }
+                let merge_count = try_u64_to_usize(u64::from(dcur.read_u32()?))?;
+                if merge_count > MAX_TABLE_MERGES {
+                    return Err(Error::BudgetExceeded {
+                        resource: "table_merges",
+                        limit: MAX_TABLE_MERGES as u64,
+                        requested: merge_count as u64,
+                    });
+                }
+                budget.pay(merge_count as u64)?;
+                let mut merges = try_vec_with_capacity::<TableCellMerge>(merge_count)?;
+                for _ in 0..merge_count {
+                    let top_row = dcur.read_u32()?;
+                    let bottom_row = dcur.read_u32()?;
+                    let left_col = dcur.read_u32()?;
+                    let right_col = dcur.read_u32()?;
+                    merges.push(TableCellMerge {
+                        top_row,
+                        bottom_row,
+                        left_col,
+                        right_col,
+                    });
+                }
+                EntityGeometry::Table {
+                    style_id,
+                    position,
+                    direction,
+                    rows,
+                    cols,
+                    row_heights,
+                    col_widths,
+                    flow_direction,
+                    cells,
+                    merges,
+                    extrusion,
+                }
+            }
         };
 
         let entity = Entity { common, geometry };
@@ -2147,6 +4783,273 @@ pub fn decode_tile_entities(
     }
 
     Ok(entities)
+}
+
+/// Encodes proxy geometry entities into a canonical `CTIL` (`v1` if core-only, `v2` if extended
+/// entities are present) byte payload suitable for storage in a `CBLB` blob chunk.
+pub fn encode_proxy_geometry(entities: &[Entity]) -> Result<Vec<u8>> {
+    encode_tile_entities(entities)
+}
+
+/// Validates and decodes a `CTIL` proxy geometry payload stored inside a `CBLB` blob chunk.
+pub fn decode_proxy_geometry(
+    bytes: &[u8],
+    limits: &Limits,
+    budget: &mut WorkBudget,
+) -> Result<Vec<Entity>> {
+    decode_tile_entities(bytes, limits, budget)
+}
+
+/// Exact Kay-Kajiya 3D slab intersection test for an infinite [`EntityGeometry::Ray`]
+/// (`is_ray = true`, `t >= 0.0`) or [`EntityGeometry::XLine`] (`is_ray = false`, `t in (-inf, +inf)`)
+/// against a finite [`Aabb3`].
+#[must_use]
+pub(crate) fn ray_or_xline_intersects_aabb(
+    origin: [f64; 3],
+    direction: [f64; 3],
+    is_ray: bool,
+    bbox: &Aabb3,
+) -> bool {
+    let mut t_min = if is_ray { 0.0 } else { f64::NEG_INFINITY };
+    let mut t_max = f64::INFINITY;
+
+    for i in 0..3 {
+        let d = direction[i];
+        if d == 0.0 {
+            if origin[i] < bbox.min[i] || origin[i] > bbox.max[i] {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bbox.min[i] - origin[i]) * inv;
+            let mut t2 = (bbox.max[i] - origin[i]) * inv;
+            if t1 > t2 {
+                core::mem::swap(&mut t1, &mut t2);
+            }
+            if t1 > t_min {
+                t_min = t1;
+            }
+            if t2 < t_max {
+                t_max = t2;
+            }
+            if t_min > t_max {
+                return false;
+            }
+        }
+    }
+
+    if is_ray {
+        t_max >= t_min && t_max >= 0.0
+    } else {
+        t_max >= t_min
+    }
+}
+
+fn vec3_len(v: [f64; 3]) -> f64 {
+    math_sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+}
+
+fn validate_nonzero_dir3(v: [f64; 3], label: &'static str) -> Result<()> {
+    validate_finite_point3(v, label)?;
+    let len = vec3_len(v);
+    if !len.is_finite() || len <= DEFAULT_NORMAL_EPS {
+        return Err(Error::InvalidData(label));
+    }
+    Ok(())
+}
+
+fn fp_point3(buf: &mut Vec<u8>, p: [f64; 3]) {
+    for v in p {
+        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+}
+
+fn fp_opt_u32(buf: &mut Vec<u8>, val: Option<u32>) {
+    match val {
+        None => buf.push(0),
+        Some(v) => {
+            buf.push(1);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn fp_opt_color(buf: &mut Vec<u8>, val: Option<Color>) {
+    match val {
+        None => buf.push(0),
+        Some(c) => {
+            buf.push(1);
+            buf.extend_from_slice(&c.to_bytes());
+        }
+    }
+}
+
+fn fp_opt_associative(buf: &mut Vec<u8>, assoc: Option<&AssociativeBinding>) {
+    match assoc {
+        None => buf.push(0),
+        Some(b) => {
+            buf.push(1);
+            buf.push(b.on_delete.to_u8());
+            buf.push(b.on_target_modify.to_u8());
+            buf.extend_from_slice(&(b.anchors.len() as u64).to_le_bytes());
+            for a in &b.anchors {
+                buf.extend_from_slice(&a.target_id.0.to_le_bytes());
+                encode_sub_element(buf, a.sub_element);
+                buf.extend_from_slice(&a.target_fingerprint.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn write_opt_u32_desc(out: &mut Vec<u8>, val: Option<u32>) {
+    match val {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn write_opt_color_desc(out: &mut Vec<u8>, val: Option<Color>) {
+    match val {
+        None => out.push(0),
+        Some(c) => {
+            out.push(1);
+            out.extend_from_slice(&c.to_bytes());
+        }
+    }
+}
+
+fn read_opt_u32_desc(cursor: &mut SchemaCursor<'_>) -> Result<Option<u32>> {
+    match cursor.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(cursor.read_u32()?)),
+        _ => Err(Error::InvalidData(
+            "invalid Option<u32> presence tag in tile",
+        )),
+    }
+}
+
+fn read_opt_color_desc(cursor: &mut SchemaCursor<'_>) -> Result<Option<Color>> {
+    match cursor.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(Color::from_bytes(cursor.read_exact::<4>()?)?)),
+        _ => Err(Error::InvalidData(
+            "invalid Option<Color> presence tag in tile",
+        )),
+    }
+}
+
+fn encode_sub_element(out: &mut Vec<u8>, sub: SubElementRef) {
+    match sub {
+        SubElementRef::WholeEntity => out.push(0),
+        SubElementRef::Vertex(i) => {
+            out.push(1);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        SubElementRef::Edge(i) => {
+            out.push(2);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        SubElementRef::ArcCenter => out.push(3),
+        SubElementRef::ArcStart => out.push(4),
+        SubElementRef::ArcEnd => out.push(5),
+        SubElementRef::Midpoint(i) => {
+            out.push(6);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        SubElementRef::Custom { kind, index } => {
+            out.push(7);
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&index.to_le_bytes());
+        }
+    }
+}
+
+fn decode_sub_element(cursor: &mut SchemaCursor<'_>) -> Result<SubElementRef> {
+    match cursor.read_u8()? {
+        0 => Ok(SubElementRef::WholeEntity),
+        1 => Ok(SubElementRef::Vertex(cursor.read_u32()?)),
+        2 => Ok(SubElementRef::Edge(cursor.read_u32()?)),
+        3 => Ok(SubElementRef::ArcCenter),
+        4 => Ok(SubElementRef::ArcStart),
+        5 => Ok(SubElementRef::ArcEnd),
+        6 => Ok(SubElementRef::Midpoint(cursor.read_u32()?)),
+        7 => {
+            let kind = cursor.read_u16()?;
+            let index = cursor.read_u32()?;
+            Ok(SubElementRef::Custom { kind, index })
+        }
+        _ => Err(Error::InvalidData("unknown SubElementRef tag")),
+    }
+}
+
+fn encode_opt_associative(out: &mut Vec<u8>, assoc: Option<&AssociativeBinding>) -> Result<()> {
+    match assoc {
+        None => {
+            out.push(0);
+            Ok(())
+        }
+        Some(b) => {
+            out.push(1);
+            out.push(b.on_delete.to_u8());
+            out.push(b.on_target_modify.to_u8());
+            push_u32(out, b.anchors.len())?;
+            for a in &b.anchors {
+                out.extend_from_slice(&a.target_id.0.to_le_bytes());
+                encode_sub_element(out, a.sub_element);
+                out.extend_from_slice(&a.target_fingerprint.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn decode_opt_associative(
+    cursor: &mut SchemaCursor<'_>,
+    budget: &mut WorkBudget,
+) -> Result<Option<AssociativeBinding>> {
+    match cursor.read_u8()? {
+        0 => Ok(None),
+        1 => {
+            let on_delete = OnDeletePolicy::from_u8(cursor.read_u8()?)?;
+            let on_target_modify = OnTargetModifyPolicy::from_u8(cursor.read_u8()?)?;
+            let count = try_u64_to_usize(u64::from(cursor.read_u32()?))?;
+            if count == 0 {
+                return Err(Error::InvalidData(
+                    "associative binding must have at least one anchor",
+                ));
+            }
+            if count > MAX_ASSOCIATIVE_ANCHORS {
+                return Err(Error::BudgetExceeded {
+                    resource: "associative_anchors",
+                    limit: MAX_ASSOCIATIVE_ANCHORS as u64,
+                    requested: count as u64,
+                });
+            }
+            budget.pay(count as u64)?;
+            let mut anchors = try_vec_with_capacity::<AssociativeAnchor>(count)?;
+            for _ in 0..count {
+                let target_id = EntityId::new(cursor.read_u64()?)?;
+                let sub_element = decode_sub_element(cursor)?;
+                let target_fingerprint = cursor.read_u64()?;
+                anchors.push(AssociativeAnchor {
+                    target_id,
+                    sub_element,
+                    target_fingerprint,
+                });
+            }
+            Ok(Some(AssociativeBinding {
+                anchors,
+                on_delete,
+                on_target_modify,
+            }))
+        }
+        _ => Err(Error::InvalidData(
+            "invalid Option<AssociativeBinding> presence tag",
+        )),
+    }
 }
 
 fn normalize_extrusion(extrusion: Option<[f64; 3]>) -> Option<[f64; 3]> {
@@ -2368,16 +5271,7 @@ fn planar_rect_to_aabb(
 }
 
 fn arbitrary_axis_basis(normal: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
-    let az = normalize3(normal);
-    let threshold = 1.0 / 64.0;
-    let ref_axis = if abs_f64(az[0]) < threshold && abs_f64(az[1]) < threshold {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let ax = normalize3(cross3(ref_axis, az));
-    let ay = normalize3(cross3(az, ax));
-    (ax, ay, az)
+    math_arbitrary_axis_basis(normal).as_tuple()
 }
 
 fn ocs_to_wcs(p: [f64; 3], ax: [f64; 3], ay: [f64; 3], az: [f64; 3]) -> [f64; 3] {
@@ -2386,23 +5280,6 @@ fn ocs_to_wcs(p: [f64; 3], ax: [f64; 3], ay: [f64; 3], az: [f64; 3]) -> [f64; 3]
         p[0] * ax[1] + p[1] * ay[1] + p[2] * az[1],
         p[0] * ax[2] + p[1] * ay[2] + p[2] * az[2],
     ]
-}
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let len = sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if len == 0.0 || !len.is_finite() {
-        DEFAULT_EXTRUSION_NORMAL
-    } else {
-        [v[0] / len, v[1] / len, v[2] / len]
-    }
 }
 
 fn push_u32(out: &mut Vec<u8>, len: usize) -> Result<()> {
@@ -2503,7 +5380,7 @@ fn read_bool(cursor: &mut SchemaCursor<'_>, label: &'static str) -> Result<bool>
 }
 
 pub(crate) fn abs_f64(x: f64) -> f64 {
-    f64::from_bits(x.to_bits() & !(1u64 << 63))
+    math_abs_f64(x)
 }
 
 pub(crate) fn min_f64(a: f64, b: f64) -> f64 {
@@ -2525,22 +5402,7 @@ pub(crate) fn max_f64(a: f64, b: f64) -> f64 {
 /// `no_std`-compatible square root for non-negative finite `f64` values.
 #[must_use]
 pub(crate) fn sqrt_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        if x <= 0.0 || !x.is_finite() {
-            return if x == 0.0 { 0.0 } else { f64::NAN };
-        }
-        // Fast IEEE-754 initial approximation followed by Newton-Raphson refinement.
-        let mut y = f64::from_bits((x.to_bits() >> 1) + (0x3ff0_0000_0000_0000u64 >> 1));
-        for _ in 0..8 {
-            y = 0.5 * (y + x / y);
-        }
-        y
-    }
+    math_sqrt_f64(x)
 }
 
 /// Overflow-safe `no_std` Euclidean 2D norm `sqrt(dx^2 + dy^2)`.

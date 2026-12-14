@@ -447,6 +447,7 @@ fn build_rich_fixture_document() -> (
         strings,
         metadata,
         tables,
+        extended_tables: cadf::ExtendedTables::default(),
         spaces,
         extensions,
         blobs,
@@ -788,6 +789,7 @@ fn end_to_end_mixed_version_cross_editor_roundtrip() {
             &SnapshotWriteOptions {
                 generation: 2,
                 max_disposable_bytes: None,
+                min_format_version: None,
             },
             &multi_tile_cfg,
             ReconcileOptions::default(),
