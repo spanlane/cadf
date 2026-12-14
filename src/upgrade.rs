@@ -2,8 +2,8 @@
 //!
 //! Upgrades legacy v0.1 `spanlane-cad` M2.5 and pre-M2.5 DXF/DWG draft extensions
 //! (`cadf.draft.dimension`, `cadf.draft.viewport`, `cadf.draft.unbounded`) stored as
-//! [`CustomEntityEnvelope`] / [`ExtensionRecord`] JSON payloads into native CADF v0.2
-//! entities and [`ExtendedTables`] entries with zero external Cargo dependencies.
+//! [`crate::CustomEntityEnvelope`] / [`crate::ExtensionRecord`] JSON payloads into native CADF v0.2
+//! entities and [`crate::ExtendedTables`] entries with zero external Cargo dependencies.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
