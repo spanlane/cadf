@@ -12,11 +12,12 @@ No vendor SDK headers or binaries are vendored in this repository; all host SDK 
 - **AutoLISP Entrypoints**:
   - `(cadf-open "path/to/in.cadf")` -> `T` on success, `nil` on failure.
   - `(cadf-save "path/to/out.cadf")` -> `T` on success, `nil` on failure.
-- **Core Coverage**:
-  - Tables: `AcDbLinetypeTable`, `AcDbTextStyleTable`, `AcDbLayerTable`, `AcDbBlockTable` (leaf-first topological order), `AcDbLayout` (ModelSpace + PaperSpace), `$INSUNITS` explicit mapping.
-  - Entities: all 12 CADF v0.1 core kinds (`Point`, `Line`, `Circle`, `Arc`, `Ellipse`, `Polyline3d`, `LwPolyline`, `Spline`, `Hatch`, `Text`, `MText`, `BlockInsert`/`MINSERT`).
+- **Core Coverage (CADF v0.2 / C-ABI v2)**:
+  - ABI Guard: `AcRx::kInitAppMsg` validates `cadf_abi_version() == CADF_ABI_VERSION` (`2`) and fails closed on mismatch.
+  - Tables: `AcDbLinetypeTable`, `AcDbTextStyleTable`, `AcDbLayerTable`, `AcDbBlockTable` (4-phase shell creation + leaf-first topological population), `AcDbLayout` (ModelSpace + PaperSpace), `$INSUNITS` explicit mapping, plus v0.2 extended style tables (`AcDbDimStyleTable`, `ACAD_MLEADERSTYLE`, `ACAD_TABLESTYLE`).
+  - Entities: all 12 CADF v0.1 core kinds (`Point`, `Line`, `Circle`, `Arc`, `Ellipse`, `Polyline3d`, `LwPolyline`, `Spline`, `Hatch`, `Text`, `MText`, `BlockInsert`/`MINSERT`) plus all 7 CADF v0.2 extended kinds (`Dimension` across all 8 `AcDb*Dimension` subclasses with `DimStyleOverrides`, floating PaperSpace `Viewport` with clip boundaries & per-viewport layer overrides, `Ray`, `XLine`, `Leader` with post-linked annotations, `MLeader`, and `Table` with `suppressRegenerateTable` bulk population).
   - Properties & Draw Order: `CommonProps` (ACI, TrueColor, ByLayer, ByBlock, lineweight, ltscale, transparency, visibility) and `AcDbSortentsTable`.
-  - D2 Host-DB Sidecar: `RegApp "CADF"` (`CADF_EID` / `CADF_SID` / `CADF_LID` XDATA) + `ACAD_NOD -> CADF_SIDECAR` Xrecord storing `CSDC` blobs split into ordered `310` binary chunks (`<= 127` bytes each).
+  - D2 Host-DB Sidecar: `RegApp "CADF"` (`CADF_EID` / `CADF_SID` / `CADF_LID` XDATA) + `ACAD_NOD -> CADF_SIDECAR` Xrecord storing `CSDC` v3 blobs split into ordered `310` binary chunks (`<= 127` bytes each).
   - Strict UTF-8 <-> `ACHAR`/`wchar_t` transcoding (UTF-32 on macOS, UTF-16 with surrogate pairs on Windows).
 
 ## Building

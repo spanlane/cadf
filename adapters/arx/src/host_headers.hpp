@@ -15,8 +15,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <oaidl.h>
 #elif !defined(CAD_TARGET_BRX)
 using HWND = void*;
+using HMENU = void*;
 #endif
 
 #include "rxregsvc.h"
@@ -28,6 +30,18 @@ using HWND = void*;
 #include "dbelipse.h"
 #include "dbspline.h"
 #include "dbhatch.h"
+#include "dbdim.h"
+#include "dbray.h"
+#include "dbxline.h"
+#include "dblead.h"
+#include "dbmleader.h"
+#include "dbmleaderstyle.h"
+#include "dbtable.h"
+#if defined(CAD_TARGET_BRX)
+#include "AcDb/AcDbTableStyle.h"
+#else
+#include "dbTableStyle.h"
+#endif
 #include "dblayout.h"
 #include "dbxrecrd.h"
 #include "dbapserv.h"

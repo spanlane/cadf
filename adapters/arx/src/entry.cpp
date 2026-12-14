@@ -3,6 +3,7 @@
 
 #include <string>
 
+#include "cadf.h"
 #include "exporter.hpp"
 #include "host_compat.hpp"
 #include "host_headers.hpp"
@@ -268,7 +269,15 @@ CADF_ADAPTER_EXPORT int acrxGetApiVersion() {
 
 CADF_ADAPTER_EXPORT AcRx::AppRetCode acrxEntryPoint(AcRx::AppMsgCode msg, void* pkt) {
     switch (msg) {
-        case AcRx::kInitAppMsg:
+        case AcRx::kInitAppMsg: {
+            const uint32_t runtime_abi = cadf_abi_version();
+            if (runtime_abi != CADF_ABI_VERSION) {
+                g_last_error = "CADF C-ABI version mismatch: header=" +
+                               std::to_string(CADF_ABI_VERSION) +
+                               ", runtime=" + std::to_string(runtime_abi);
+                print_msg(g_last_error);
+                return AcRx::kRetError;
+            }
             acrxDynamicLinker->unlockApplication(pkt);
             acrxDynamicLinker->registerAppMDIAware(pkt);
 #if defined(CADF_ENABLE_LIFECYCLE_REACTORS) && CADF_ENABLE_LIFECYCLE_REACTORS
@@ -311,6 +320,7 @@ CADF_ADAPTER_EXPORT AcRx::AppRetCode acrxEntryPoint(AcRx::AppMsgCode msg, void* 
                                     cmd_cadf_save_basic);
 #endif
             break;
+        }
 
         case AcRx::kLoadDwgMsg:
             acedDefun(ACRX_T("cadf-open"), kLispFuncOpen);

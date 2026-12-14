@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cadf.h"
+#include "host_compat.hpp"
 #include "sidecar.hpp"
 #include "utf8_conv.hpp"
 
@@ -112,6 +113,9 @@ struct ExportTables {
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> text_styles;
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> layers;
     std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> blocks;
+    std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> dim_styles;
+    std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> mleader_styles;
+    std::unordered_map<AcDbObjectId, std::uint32_t, ObjectIdHash> table_styles;
     std::unordered_set<std::uint32_t> used_space_ids;
     std::unordered_set<std::uint64_t> used_entity_ids;
     std::uint32_t next_space_id = 1;
@@ -121,6 +125,9 @@ struct ExportTables {
     std::uint32_t default_lt_id = 0;
     std::uint32_t default_style_id = 0;
     std::uint32_t default_layer_id = 0;
+    std::uint32_t default_dim_style_id = 0;
+    std::uint32_t default_mleader_style_id = 0;
+    std::uint32_t default_table_style_id = 0;
 
     std::uint32_t alloc_space_id(std::optional<std::uint32_t> preferred) {
         if (preferred.has_value() && used_space_ids.insert(*preferred).second) {
@@ -528,6 +535,547 @@ bool export_layouts_and_blocks(AcDbDatabase* db,
     return true;
 }
 
+double finite_pos(double v, double fallback) {
+    return std::isfinite(v) && v > 0.0 ? v : fallback;
+}
+
+double finite_nonneg(double v, double fallback = 0.0) {
+    return std::isfinite(v) && v >= 0.0 ? v : fallback;
+}
+
+double finite_or(double v, double fallback = 0.0) {
+    return std::isfinite(v) ? v : fallback;
+}
+
+bool cadf_colors_equal(const CadfColor& a, const CadfColor& b) {
+    return a.tag == b.tag && a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+bool export_dim_styles(AcDbDatabase* db, CadfDoc* doc, ExportTables& tables, std::string& err) {
+    AcDbDimStyleTable* raw_tbl = nullptr;
+    if (db->getDimStyleTable(raw_tbl, AcDb::kForRead) != Acad::eOk || raw_tbl == nullptr) {
+        return true;
+    }
+    AcDbObjectPointer<AcDbDimStyleTable> tbl;
+    tbl.acquire(raw_tbl);
+
+    AcDbDimStyleTableIterator* raw_it = nullptr;
+    if (tbl->newIterator(raw_it) != Acad::eOk || raw_it == nullptr) {
+        return true;
+    }
+
+    std::uint32_t next_id = 1;
+    bool used_zero = false;
+    bool have_default = false;
+    for (; !raw_it->done(); raw_it->step()) {
+        AcDbDimStyleTableRecord* raw_rec = nullptr;
+        if (raw_it->getRecord(raw_rec, AcDb::kForRead) != Acad::eOk || raw_rec == nullptr) {
+            continue;
+        }
+        AcDbObjectPointer<AcDbDimStyleTableRecord> rec;
+        rec.acquire(raw_rec);
+
+        const ACHAR* name_w = nullptr;
+        if (rec->getName(name_w) != Acad::eOk || name_w == nullptr) {
+            continue;
+        }
+        const std::string name = achar_to_utf8(name_w);
+        if (name.empty()) {
+            continue;
+        }
+
+        std::uint32_t id = 0;
+        if (!used_zero && iequals_ascii(name, "Standard")) {
+            id = 0;
+            used_zero = true;
+        } else {
+            id = next_id++;
+        }
+
+        CadfDimStyleInfo info{};
+        info.struct_size = sizeof(CadfDimStyleInfo);
+        info.id = id;
+        info.name = cadf_sv(name);
+
+        auto ts_it = tables.text_styles.find(rec->dimtxsty());
+        info.text_style_id =
+            (ts_it != tables.text_styles.end()) ? ts_it->second : tables.default_style_id;
+
+        if (auto it = tables.linetypes.find(rec->dimltype()); it != tables.linetypes.end()) {
+            info.has_dim_linetype_id = true;
+            info.dim_linetype_id = it->second;
+        }
+        if (auto it = tables.linetypes.find(rec->dimltex1()); it != tables.linetypes.end()) {
+            info.has_ext1_linetype_id = true;
+            info.ext1_linetype_id = it->second;
+        }
+        if (auto it = tables.linetypes.find(rec->dimltex2()); it != tables.linetypes.end()) {
+            info.has_ext2_linetype_id = true;
+            info.ext2_linetype_id = it->second;
+        }
+        if (auto it = tables.blocks.find(rec->dimblk1()); it != tables.blocks.end()) {
+            info.has_arrow_block_1 = true;
+            info.arrow_block_1 = it->second;
+        }
+        if (auto it = tables.blocks.find(rec->dimblk2()); it != tables.blocks.end()) {
+            info.has_arrow_block_2 = true;
+            info.arrow_block_2 = it->second;
+        }
+        if (auto it = tables.blocks.find(rec->dimldrblk()); it != tables.blocks.end()) {
+            info.has_leader_arrow_block = true;
+            info.leader_arrow_block = it->second;
+        }
+
+        info.text_height = finite_pos(rec->dimtxt(), 2.5);
+        info.arrow_size = finite_nonneg(rec->dimasz(), 2.5);
+        info.ext_line_offset = finite_nonneg(rec->dimexo(), 0.625);
+        info.ext_line_extend = finite_nonneg(rec->dimexe(), 1.25);
+        info.text_gap = finite_or(rec->dimgap(), 0.625);
+        info.scale_factor = finite_nonneg(rec->dimscale(), 1.0);
+        const double lfac = rec->dimlfac();
+        info.linear_scale = (std::isfinite(lfac) && std::fabs(lfac) > 1e-12) ? lfac : 1.0;
+        info.tick_size = finite_nonneg(rec->dimtsz(), 0.0);
+        info.center_mark_size = finite_or(rec->dimcen(), 2.5);
+        info.dim_line_increment = finite_nonneg(rec->dimdli(), 3.75);
+        info.rounding = finite_nonneg(rec->dimrnd(), 0.0);
+
+        info.dim_line_color = from_accm_color(rec->dimclrd());
+        info.ext_line_color = from_accm_color(rec->dimclre());
+        info.text_color = from_accm_color(rec->dimclrt());
+        info.dim_line_weight = static_cast<std::int16_t>(rec->dimlwd());
+        info.ext_line_weight = static_cast<std::int16_t>(rec->dimlwe());
+
+        info.linear_precision = static_cast<std::uint8_t>(std::clamp(rec->dimdec(), 0, 12));
+        info.angular_precision = static_cast<std::uint8_t>(std::clamp(rec->dimadec(), 0, 12));
+        info.linear_unit_format = static_cast<std::uint8_t>(std::clamp(rec->dimlunit(), 0, 255));
+        info.angular_unit_format = static_cast<std::uint8_t>(std::clamp(rec->dimaunit(), 0, 255));
+        info.zero_suppression = static_cast<std::uint8_t>(std::clamp(rec->dimzin(), 0, 255));
+        info.angular_zero_suppression =
+            static_cast<std::uint8_t>(std::clamp(rec->dimazin(), 0, 255));
+        const ACHAR sep = rec->dimdsep();
+        info.decimal_separator =
+            (sep > 0 && sep < 128) ? static_cast<std::uint8_t>(sep) : static_cast<std::uint8_t>('.');
+        info.text_vertical_pos = static_cast<std::uint8_t>(std::clamp(rec->dimtad(), 0, 255));
+        info.text_horizontal_pos = static_cast<std::uint8_t>(std::clamp(rec->dimjust(), 0, 255));
+        info.text_alignment_flags = static_cast<std::uint8_t>(
+            (rec->dimtih() ? 1u : 0u) | (rec->dimtoh() ? 2u : 0u));
+        info.suppress_flags = static_cast<std::uint8_t>(
+            (rec->dimsd1() ? 1u : 0u) | (rec->dimsd2() ? 2u : 0u) |
+            (rec->dimse1() ? 4u : 0u) | (rec->dimse2() ? 8u : 0u));
+
+        const std::string post_fix =
+            rec->dimpost() != nullptr ? achar_to_utf8(rec->dimpost()) : std::string{};
+        const std::string alt_post_fix =
+            rec->dimapost() != nullptr ? achar_to_utf8(rec->dimapost()) : std::string{};
+        info.post_fix = cadf_sv(post_fix);
+        info.alt_units_enabled = rec->dimalt();
+        info.alt_scale = finite_pos(rec->dimaltf(), 25.4);
+        info.alt_precision = static_cast<std::uint8_t>(std::clamp(rec->dimaltd(), 0, 12));
+        info.alt_post_fix = cadf_sv(alt_post_fix);
+
+        if (cadf_doc_upsert_dim_style(doc, &info) != CADF_OK) {
+            delete raw_it;
+            err = last_ffi_err("cadf_doc_upsert_dim_style");
+            return false;
+        }
+        tables.dim_styles[rec->objectId()] = id;
+        if (!have_default || id == 0) {
+            tables.default_dim_style_id = id;
+            have_default = true;
+        }
+    }
+    delete raw_it;
+    return true;
+}
+
+bool export_mleader_styles(AcDbDatabase* db, CadfDoc* doc, ExportTables& tables, std::string& err) {
+    AcDbDictionary* raw_nod = nullptr;
+    if (db->getNamedObjectsDictionary(raw_nod, AcDb::kForRead) != Acad::eOk || raw_nod == nullptr) {
+        return true;
+    }
+    AcDbObjectPointer<AcDbDictionary> nod;
+    nod.acquire(raw_nod);
+
+    AcDbObjectId dict_id;
+    if (nod->getAt(ACRX_T("ACAD_MLEADERSTYLE"), dict_id) != Acad::eOk || dict_id.isNull()) {
+        return true;
+    }
+    AcDbObjectPointer<AcDbDictionary> dict(dict_id, AcDb::kForRead);
+    if (dict.openStatus() != Acad::eOk) {
+        return true;
+    }
+
+    AcDbDictionaryIterator* raw_it = dict->newIterator();
+    if (raw_it == nullptr) {
+        return true;
+    }
+
+    std::uint32_t next_id = 1;
+    bool used_zero = false;
+    bool have_default = false;
+    for (; !raw_it->done(); raw_it->next()) {
+        AcDbObjectPointer<AcDbMLeaderStyle> rec(raw_it->objectId(), AcDb::kForRead);
+        if (rec.openStatus() != Acad::eOk) {
+            continue;
+        }
+        std::string name = raw_it->name() != nullptr ? achar_to_utf8(raw_it->name()) : std::string{};
+        if (name.empty()) {
+            ACHAR* raw_name = nullptr;
+            if (rec->getName(raw_name) == Acad::eOk) {
+                name = take_achar_utf8(raw_name);
+            }
+        }
+        if (name.empty()) {
+            continue;
+        }
+
+        std::uint32_t id = 0;
+        if (!used_zero && iequals_ascii(name, "Standard")) {
+            id = 0;
+            used_zero = true;
+        } else {
+            id = next_id++;
+        }
+
+        CadfMLeaderStyleInfo info{};
+        info.struct_size = sizeof(CadfMLeaderStyleInfo);
+        info.id = id;
+        info.name = cadf_sv(name);
+
+        auto ts_it = tables.text_styles.find(rec->textStyleId());
+        info.text_style_id =
+            (ts_it != tables.text_styles.end()) ? ts_it->second : tables.default_style_id;
+
+        if (auto it = tables.blocks.find(rec->arrowSymbolId()); it != tables.blocks.end()) {
+            info.has_arrow_block_id = true;
+            info.arrow_block_id = it->second;
+        }
+        if (auto it = tables.blocks.find(rec->blockId()); it != tables.blocks.end()) {
+            info.has_content_block_id = true;
+            info.content_block_id = it->second;
+        }
+        if (auto it = tables.linetypes.find(rec->leaderLineTypeId()); it != tables.linetypes.end()) {
+            info.has_leader_linetype_id = true;
+            info.leader_linetype_id = it->second;
+        }
+
+        info.leader_color = from_accm_color(rec->leaderLineColor());
+        info.text_color = from_accm_color(rec->textColor());
+        info.leader_lineweight = static_cast<std::int16_t>(mleader_style_lineweight(rec.object()));
+
+        switch (rec->leaderLineType()) {
+            case AcDbMLeaderStyle::kInVisibleLeader:
+                info.leader_type = 0;
+                break;
+            case AcDbMLeaderStyle::kSplineLeader:
+                info.leader_type = 2;
+                break;
+            case AcDbMLeaderStyle::kStraightLeader:
+            default:
+                info.leader_type = 1;
+                break;
+        }
+        switch (rec->contentType()) {
+            case AcDbMLeaderStyle::kNoneContent:
+                info.content_type = 0;
+                break;
+            case AcDbMLeaderStyle::kBlockContent:
+                info.content_type = 1;
+                break;
+            case AcDbMLeaderStyle::kMTextContent:
+            default:
+                info.content_type = 2;
+                break;
+        }
+
+        info.arrow_size = finite_nonneg(rec->arrowSize(), 0.18);
+        info.text_height = finite_pos(rec->textHeight(), 0.18);
+        info.dogleg_length = finite_nonneg(rec->doglegLength(), 0.36);
+        info.landing_gap = finite_nonneg(rec->landingGap(), 0.09);
+        info.enable_landing = rec->enableLanding();
+        info.enable_dogleg = rec->enableDogleg();
+        info.scale = finite_pos(rec->scale(), 1.0);
+
+        if (cadf_doc_upsert_mleader_style(doc, &info) != CADF_OK) {
+            delete raw_it;
+            err = last_ffi_err("cadf_doc_upsert_mleader_style");
+            return false;
+        }
+        tables.mleader_styles[rec->objectId()] = id;
+        if (!have_default || id == 0) {
+            tables.default_mleader_style_id = id;
+            have_default = true;
+        }
+    }
+    delete raw_it;
+    return true;
+}
+
+bool export_table_styles(AcDbDatabase* db, CadfDoc* doc, ExportTables& tables, std::string& err) {
+    AcDbObjectId dict_id = db->tableStyleDictionaryId();
+    if (dict_id.isNull()) {
+        return true;
+    }
+    AcDbObjectPointer<AcDbDictionary> dict(dict_id, AcDb::kForRead);
+    if (dict.openStatus() != Acad::eOk) {
+        return true;
+    }
+
+    AcDbDictionaryIterator* raw_it = dict->newIterator();
+    if (raw_it == nullptr) {
+        return true;
+    }
+
+    std::uint32_t next_id = 1;
+    bool used_zero = false;
+    bool have_default = false;
+    for (; !raw_it->done(); raw_it->next()) {
+        AcDbObjectPointer<AcDbTableStyle> rec(raw_it->objectId(), AcDb::kForRead);
+        if (rec.openStatus() != Acad::eOk) {
+            continue;
+        }
+        const std::string name =
+            raw_it->name() != nullptr ? achar_to_utf8(raw_it->name()) : std::string{};
+        if (name.empty()) {
+            continue;
+        }
+
+        std::uint32_t id = 0;
+        if (!used_zero && iequals_ascii(name, "Standard")) {
+            id = 0;
+            used_zero = true;
+        } else {
+            id = next_id++;
+        }
+
+        CadfTableStyleInfo info{};
+        info.struct_size = sizeof(CadfTableStyleInfo);
+        info.id = id;
+        info.name = cadf_sv(name);
+
+        auto ts_it = tables.text_styles.find(rec->textStyle(AcDb::kDataRow));
+        info.text_style_id =
+            (ts_it != tables.text_styles.end()) ? ts_it->second : tables.default_style_id;
+
+        info.flow_direction = (rec->flowDirection() == AcDb::kBtoT) ? 1 : 0;
+        info.horizontal_cell_margin = finite_nonneg(rec->horzCellMargin(), 0.06);
+        info.vertical_cell_margin = finite_nonneg(rec->vertCellMargin(), 0.06);
+        info.title_suppressed = rec->isTitleSuppressed();
+        info.header_suppressed = rec->isHeaderSuppressed();
+        info.title_text_height = finite_pos(rec->textHeight(AcDb::kTitleRow), 0.25);
+        info.header_text_height = finite_pos(rec->textHeight(AcDb::kHeaderRow), 0.18);
+        info.data_text_height = finite_pos(rec->textHeight(AcDb::kDataRow), 0.18);
+        info.grid_color = from_accm_color(rec->gridColor(AcDb::kHorzTop, AcDb::kDataRow));
+        info.text_color = from_accm_color(rec->color(AcDb::kDataRow));
+        info.has_fill_color = !rec->isBackgroundColorNone(AcDb::kDataRow);
+        if (info.has_fill_color) {
+            info.fill_color = from_accm_color(rec->backgroundColor(AcDb::kDataRow));
+        }
+
+        if (cadf_doc_upsert_table_style(doc, &info) != CADF_OK) {
+            delete raw_it;
+            err = last_ffi_err("cadf_doc_upsert_table_style");
+            return false;
+        }
+        tables.table_styles[rec->objectId()] = id;
+        if (!have_default || id == 0) {
+            tables.default_table_style_id = id;
+            have_default = true;
+        }
+    }
+    delete raw_it;
+    return true;
+}
+
+CadfDimStyleOverrides extract_dim_style_overrides(const AcDbDimStyleTableRecord* ovr,
+                                                  const AcDbObjectId& base_style_oid,
+                                                  const ExportTables& tables,
+                                                  std::string& out_post_fix_storage) {
+    CadfDimStyleOverrides out{};
+    out_post_fix_storage.clear();
+    if (ovr == nullptr || base_style_oid.isNull()) {
+        return out;
+    }
+    AcDbObjectPointer<AcDbDimStyleTableRecord> base(base_style_oid, AcDb::kForRead);
+    if (base.openStatus() != Acad::eOk) {
+        return out;
+    }
+
+    auto diff_f64 = [](double a, double b) {
+        return std::isfinite(a) && std::isfinite(b) && std::fabs(a - b) > 1e-9;
+    };
+
+    if (ovr->dimtxsty() != base->dimtxsty()) {
+        if (auto it = tables.text_styles.find(ovr->dimtxsty()); it != tables.text_styles.end()) {
+            out.mask |= CADF_DIM_OVR_TEXT_STYLE_ID;
+            out.text_style_id = it->second;
+        }
+    }
+    if (diff_f64(ovr->dimtxt(), base->dimtxt()) && ovr->dimtxt() > 0.0) {
+        out.mask |= CADF_DIM_OVR_TEXT_HEIGHT;
+        out.text_height = ovr->dimtxt();
+    }
+    if (diff_f64(ovr->dimasz(), base->dimasz()) && ovr->dimasz() >= 0.0) {
+        out.mask |= CADF_DIM_OVR_ARROW_SIZE;
+        out.arrow_size = ovr->dimasz();
+    }
+    if (diff_f64(ovr->dimexo(), base->dimexo()) && ovr->dimexo() >= 0.0) {
+        out.mask |= CADF_DIM_OVR_EXT_LINE_OFFSET;
+        out.ext_line_offset = ovr->dimexo();
+    }
+    if (diff_f64(ovr->dimexe(), base->dimexe()) && ovr->dimexe() >= 0.0) {
+        out.mask |= CADF_DIM_OVR_EXT_LINE_EXTEND;
+        out.ext_line_extend = ovr->dimexe();
+    }
+    if (diff_f64(ovr->dimgap(), base->dimgap())) {
+        out.mask |= CADF_DIM_OVR_TEXT_GAP;
+        out.text_gap = ovr->dimgap();
+    }
+    if (diff_f64(ovr->dimscale(), base->dimscale()) && ovr->dimscale() >= 0.0) {
+        out.mask |= CADF_DIM_OVR_SCALE_FACTOR;
+        out.scale_factor = ovr->dimscale();
+    }
+    if (diff_f64(ovr->dimlfac(), base->dimlfac()) && std::fabs(ovr->dimlfac()) > 1e-12) {
+        out.mask |= CADF_DIM_OVR_LINEAR_SCALE;
+        out.linear_scale = ovr->dimlfac();
+    }
+    if (diff_f64(ovr->dimtsz(), base->dimtsz()) && ovr->dimtsz() >= 0.0) {
+        out.mask |= CADF_DIM_OVR_TICK_SIZE;
+        out.tick_size = ovr->dimtsz();
+    }
+    if (diff_f64(ovr->dimcen(), base->dimcen())) {
+        out.mask |= CADF_DIM_OVR_CENTER_MARK_SIZE;
+        out.center_mark_size = ovr->dimcen();
+    }
+
+    const CadfColor c_clrd = from_accm_color(ovr->dimclrd());
+    if (!cadf_colors_equal(c_clrd, from_accm_color(base->dimclrd()))) {
+        out.mask |= CADF_DIM_OVR_DIM_LINE_COLOR;
+        out.dim_line_color = c_clrd;
+    }
+    const CadfColor c_clre = from_accm_color(ovr->dimclre());
+    if (!cadf_colors_equal(c_clre, from_accm_color(base->dimclre()))) {
+        out.mask |= CADF_DIM_OVR_EXT_LINE_COLOR;
+        out.ext_line_color = c_clre;
+    }
+    const CadfColor c_clrt = from_accm_color(ovr->dimclrt());
+    if (!cadf_colors_equal(c_clrt, from_accm_color(base->dimclrt()))) {
+        out.mask |= CADF_DIM_OVR_TEXT_COLOR;
+        out.text_color = c_clrt;
+    }
+    if (ovr->dimlwd() != base->dimlwd()) {
+        out.mask |= CADF_DIM_OVR_DIM_LINE_WEIGHT;
+        out.dim_line_weight = static_cast<std::int16_t>(ovr->dimlwd());
+    }
+    if (ovr->dimlwe() != base->dimlwe()) {
+        out.mask |= CADF_DIM_OVR_EXT_LINE_WEIGHT;
+        out.ext_line_weight = static_cast<std::int16_t>(ovr->dimlwe());
+    }
+    if (ovr->dimdec() != base->dimdec()) {
+        out.mask |= CADF_DIM_OVR_LINEAR_PRECISION;
+        out.linear_precision = static_cast<std::uint8_t>(std::clamp(ovr->dimdec(), 0, 12));
+    }
+    if (ovr->dimadec() != base->dimadec()) {
+        out.mask |= CADF_DIM_OVR_ANGULAR_PRECISION;
+        out.angular_precision = static_cast<std::uint8_t>(std::clamp(ovr->dimadec(), 0, 12));
+    }
+    if (ovr->dimlunit() != base->dimlunit()) {
+        out.mask |= CADF_DIM_OVR_LINEAR_UNIT_FORMAT;
+        out.linear_unit_format = static_cast<std::uint8_t>(std::clamp(ovr->dimlunit(), 0, 255));
+    }
+    if (ovr->dimaunit() != base->dimaunit()) {
+        out.mask |= CADF_DIM_OVR_ANGULAR_UNIT_FORMAT;
+        out.angular_unit_format = static_cast<std::uint8_t>(std::clamp(ovr->dimaunit(), 0, 255));
+    }
+    if (ovr->dimzin() != base->dimzin()) {
+        out.mask |= CADF_DIM_OVR_ZERO_SUPPRESSION;
+        out.zero_suppression = static_cast<std::uint8_t>(std::clamp(ovr->dimzin(), 0, 255));
+    }
+    if (ovr->dimazin() != base->dimazin()) {
+        out.mask |= CADF_DIM_OVR_ANGULAR_ZERO_SUPPRESSION;
+        out.angular_zero_suppression = static_cast<std::uint8_t>(std::clamp(ovr->dimazin(), 0, 255));
+    }
+    if (ovr->dimdsep() != base->dimdsep()) {
+        const ACHAR sep = ovr->dimdsep();
+        if (sep > 0 && sep < 128) {
+            out.mask |= CADF_DIM_OVR_DECIMAL_SEPARATOR;
+            out.decimal_separator = static_cast<std::uint8_t>(sep);
+        }
+    }
+    if (ovr->dimtad() != base->dimtad()) {
+        out.mask |= CADF_DIM_OVR_TEXT_VERTICAL_POS;
+        out.text_vertical_pos = static_cast<std::uint8_t>(std::clamp(ovr->dimtad(), 0, 255));
+    }
+    if (ovr->dimjust() != base->dimjust()) {
+        out.mask |= CADF_DIM_OVR_TEXT_HORIZONTAL_POS;
+        out.text_horizontal_pos = static_cast<std::uint8_t>(std::clamp(ovr->dimjust(), 0, 255));
+    }
+    const std::uint8_t ovr_align =
+        static_cast<std::uint8_t>((ovr->dimtih() ? 1u : 0u) | (ovr->dimtoh() ? 2u : 0u));
+    const std::uint8_t base_align =
+        static_cast<std::uint8_t>((base->dimtih() ? 1u : 0u) | (base->dimtoh() ? 2u : 0u));
+    if (ovr_align != base_align) {
+        out.mask |= CADF_DIM_OVR_TEXT_ALIGNMENT_FLAGS;
+        out.text_alignment_flags = ovr_align;
+    }
+    const std::uint8_t ovr_sup = static_cast<std::uint8_t>(
+        (ovr->dimsd1() ? 1u : 0u) | (ovr->dimsd2() ? 2u : 0u) |
+        (ovr->dimse1() ? 4u : 0u) | (ovr->dimse2() ? 8u : 0u));
+    const std::uint8_t base_sup = static_cast<std::uint8_t>(
+        (base->dimsd1() ? 1u : 0u) | (base->dimsd2() ? 2u : 0u) |
+        (base->dimse1() ? 4u : 0u) | (base->dimse2() ? 8u : 0u));
+    if (ovr_sup != base_sup) {
+        out.mask |= CADF_DIM_OVR_SUPPRESS_FLAGS;
+        out.suppress_flags = ovr_sup;
+    }
+
+    const std::string ovr_pf =
+        ovr->dimpost() != nullptr ? achar_to_utf8(ovr->dimpost()) : std::string{};
+    const std::string base_pf =
+        base->dimpost() != nullptr ? achar_to_utf8(base->dimpost()) : std::string{};
+    if (ovr_pf != base_pf) {
+        out.mask |= CADF_DIM_OVR_POST_FIX;
+        out_post_fix_storage = ovr_pf;
+    }
+
+    if (ovr->dimblk1() != base->dimblk1()) {
+        out.mask |= CADF_DIM_OVR_ARROW_BLOCK_1;
+        if (auto it = tables.blocks.find(ovr->dimblk1()); it != tables.blocks.end()) {
+            out.has_arrow_block_1 = true;
+            out.arrow_block_1 = it->second;
+        }
+    }
+    if (ovr->dimblk2() != base->dimblk2()) {
+        out.mask |= CADF_DIM_OVR_ARROW_BLOCK_2;
+        if (auto it = tables.blocks.find(ovr->dimblk2()); it != tables.blocks.end()) {
+            out.has_arrow_block_2 = true;
+            out.arrow_block_2 = it->second;
+        }
+    }
+    if (ovr->dimltype() != base->dimltype()) {
+        out.mask |= CADF_DIM_OVR_DIM_LINETYPE_ID;
+        if (auto it = tables.linetypes.find(ovr->dimltype()); it != tables.linetypes.end()) {
+            out.has_dim_linetype_id = true;
+            out.dim_linetype_id = it->second;
+        }
+    }
+    if (ovr->dimltex1() != base->dimltex1()) {
+        out.mask |= CADF_DIM_OVR_EXT1_LINETYPE_ID;
+        if (auto it = tables.linetypes.find(ovr->dimltex1()); it != tables.linetypes.end()) {
+            out.has_ext1_linetype_id = true;
+            out.ext1_linetype_id = it->second;
+        }
+    }
+    if (ovr->dimltex2() != base->dimltex2()) {
+        out.mask |= CADF_DIM_OVR_EXT2_LINETYPE_ID;
+        if (auto it = tables.linetypes.find(ovr->dimltex2()); it != tables.linetypes.end()) {
+            out.has_ext2_linetype_id = true;
+            out.ext2_linetype_id = it->second;
+        }
+    }
+    return out;
+}
+
 CadfCommonProps extract_common_props(const AcDbEntity* ent,
                                      std::uint64_t entity_id,
                                      std::uint32_t draw_order,
@@ -645,6 +1193,23 @@ bool export_space_entities(CadfDoc* doc,
 
     tables.used_entity_ids.reserve(tables.used_entity_ids.size() + ordered_oids.size());
 
+    // Pre-assign EntityIds for all entities in this space so forward cross-entity references
+    // (Viewport clip EntityRef, Leader annotation_ref) resolve regardless of draw order.
+    std::unordered_map<AcDbObjectId, std::uint64_t, ObjectIdHash> space_eids;
+    space_eids.reserve(ordered_oids.size());
+    for (const AcDbObjectId& oid : ordered_oids) {
+        AcDbObjectPointer<AcDbEntity> ent(oid, AcDb::kForRead);
+        if (ent.openStatus() != Acad::eOk || ent->isErased()) {
+            continue;
+        }
+        if (auto* vp = AcDbViewport::cast(ent.object())) {
+            if (vp->number() == 1) {
+                continue;
+            }
+        }
+        space_eids[oid] = tables.alloc_entity_id(ent.object());
+    }
+
     // Per-kind SoA accumulators (flushed in bounded 16384-entity chunks to cap peak RSS).
     static constexpr std::size_t kExportFlushChunkSize = 16384;
     std::vector<CadfCommonProps> pt_cp;
@@ -722,6 +1287,81 @@ bool export_space_entities(CadfDoc* doc,
     std::vector<double> bi_rot, bi_rsp, bi_csp;
     std::vector<std::uint16_t> bi_rows, bi_cols;
     std::vector<std::uint8_t> bi_has_ext;
+
+    // v0.2 extended entity accumulators
+    std::vector<CadfCommonProps> dim_cp;
+    std::vector<std::uint32_t> dim_sids;
+    std::vector<CadfDimStyleOverrides> dim_ovrs;
+    std::vector<std::string> dim_ovr_pf_strs;
+    std::vector<std::uint8_t> dim_kinds;
+    std::vector<std::array<double, 3>> dim_p1, dim_p2, dim_p3, dim_p4, dim_p5;
+    std::vector<double> dim_s1, dim_s2;
+    std::vector<std::uint8_t> dim_kflags;
+    std::vector<std::uint8_t> dim_has_tm;
+    std::vector<std::array<double, 3>> dim_tm;
+    std::vector<std::uint8_t> dim_has_to;
+    std::vector<std::string> dim_to_strs;
+    std::vector<double> dim_trot;
+    std::vector<std::uint8_t> dim_att;
+    std::vector<std::uint8_t> dim_has_am;
+    std::vector<double> dim_am;
+    std::vector<std::uint8_t> dim_has_ab;
+    std::vector<std::uint32_t> dim_ab;
+    std::vector<std::uint8_t> dim_has_ext;
+    std::vector<std::array<double, 3>> dim_ext;
+
+    std::vector<CadfCommonProps> vp_cp;
+    std::vector<std::array<double, 3>> vp_center, vp_vt, vp_vd;
+    std::vector<std::array<double, 2>> vp_vc;
+    std::vector<double> vp_w, vp_h, vp_vh, vp_twist, vp_lens, vp_fcz, vp_bcz;
+    std::vector<std::int16_t> vp_num;
+    std::vector<std::uint32_t> vp_flags;
+    std::vector<std::uint8_t> vp_ckind;
+    std::vector<std::uint64_t> vp_ceid;
+    std::vector<std::uint32_t> vp_lo_off{0};
+    std::vector<CadfViewportLayerOverride> vp_los;
+
+    std::vector<CadfCommonProps> ray_cp;
+    std::vector<std::array<double, 3>> ray_orig, ray_dir;
+
+    std::vector<CadfCommonProps> xln_cp;
+    std::vector<std::array<double, 3>> xln_orig, xln_dir;
+
+    std::vector<CadfCommonProps> ldr_cp;
+    std::vector<std::uint32_t> ldr_voff{0};
+    std::vector<std::array<double, 3>> ldr_verts;
+    std::vector<std::uint32_t> ldr_sids;
+    std::vector<CadfDimStyleOverrides> ldr_ovrs;
+    std::vector<std::string> ldr_ovr_pf_strs;
+    std::vector<std::uint8_t> ldr_has_aref;
+    std::vector<std::uint64_t> ldr_aref;
+    std::vector<std::uint8_t> ldr_atype, ldr_arrow, ldr_hook, ldr_hookx, ldr_spline;
+    std::vector<std::array<double, 3>> ldr_hdir, ldr_ext;
+    std::vector<double> ldr_th, ldr_tw;
+    std::vector<std::uint8_t> ldr_has_ext;
+
+    std::vector<CadfCommonProps> ml_cp;
+    std::vector<std::uint32_t> ml_sids;
+    std::vector<std::uint32_t> ml_coff{0};
+    std::vector<CadfMLeaderClusterInfo> ml_clusters;
+    std::vector<std::uint32_t> ml_lvoff{0};
+    std::vector<std::array<double, 3>> ml_lverts;
+    std::vector<CadfMLeaderContentInfo> ml_contents;
+    std::vector<std::string> ml_content_strs;
+    std::vector<double> ml_scales;
+    std::vector<std::uint8_t> ml_ltypes, ml_eland, ml_edog, ml_has_ext;
+    std::vector<std::array<double, 3>> ml_ext;
+
+    std::vector<CadfCommonProps> tb_cp;
+    std::vector<std::uint32_t> tb_sids;
+    std::vector<std::array<double, 3>> tb_pos, tb_dir, tb_ext;
+    std::vector<std::uint32_t> tb_rows, tb_cols;
+    std::vector<std::uint32_t> tb_rhoff{0}, tb_cwoff{0}, tb_celloff{0}, tb_mgoff{0};
+    std::vector<double> tb_rh, tb_cw;
+    std::vector<std::uint8_t> tb_flow, tb_has_ext;
+    std::vector<CadfTableCellInfo> tb_cells;
+    std::vector<std::string> tb_cell_strs;
+    std::vector<CadfTableCellMergeInfo> tb_merges;
 
     const bool need_draw_order_call = (cadf_doc_custom_entity_count(doc) > 0);
     std::vector<std::uint64_t> space_draw_order;
@@ -1056,6 +1696,295 @@ bool export_space_entities(CadfDoc* doc,
             bi_has_ext.clear();
             bi_ext.clear();
         }
+        if (!dim_cp.empty()) {
+            std::vector<CadfStrView> to_views;
+            to_views.reserve(dim_to_strs.size());
+            for (const auto& s : dim_to_strs) {
+                to_views.push_back(cadf_sv(s));
+            }
+            for (std::size_t i = 0; i < dim_ovrs.size(); ++i) {
+                if ((dim_ovrs[i].mask & CADF_DIM_OVR_POST_FIX) != 0) {
+                    dim_ovrs[i].post_fix = cadf_sv(dim_ovr_pf_strs[i]);
+                }
+            }
+            CadfDimensionBatch b{};
+            b.count = dim_cp.size();
+            b.common = dim_cp.data();
+            b.dim_style_ids = dim_sids.data();
+            b.overrides = dim_ovrs.data();
+            b.kinds = dim_kinds.data();
+            b.p1 = reinterpret_cast<const double(*)[3]>(dim_p1.data());
+            b.p2 = reinterpret_cast<const double(*)[3]>(dim_p2.data());
+            b.p3 = reinterpret_cast<const double(*)[3]>(dim_p3.data());
+            b.p4 = reinterpret_cast<const double(*)[3]>(dim_p4.data());
+            b.p5 = reinterpret_cast<const double(*)[3]>(dim_p5.data());
+            b.scalar1 = dim_s1.data();
+            b.scalar2 = dim_s2.data();
+            b.kind_flags = to_bool_vec(dim_kflags);
+            b.has_text_midpoint = to_bool_vec(dim_has_tm);
+            b.text_midpoints = reinterpret_cast<const double(*)[3]>(dim_tm.data());
+            b.has_text_override = to_bool_vec(dim_has_to);
+            b.text_overrides = to_views.data();
+            b.text_rotations = dim_trot.data();
+            b.attachment_points = dim_att.data();
+            b.has_actual_measurement = to_bool_vec(dim_has_am);
+            b.actual_measurements = dim_am.data();
+            b.has_assoc_block_id = to_bool_vec(dim_has_ab);
+            b.assoc_block_ids = dim_ab.data();
+            b.has_extrusion = to_bool_vec(dim_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(dim_ext.data());
+            if (cadf_doc_push_dimensions(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_dimensions");
+                return false;
+            }
+            dim_cp.clear();
+            dim_sids.clear();
+            dim_ovrs.clear();
+            dim_ovr_pf_strs.clear();
+            dim_kinds.clear();
+            dim_p1.clear();
+            dim_p2.clear();
+            dim_p3.clear();
+            dim_p4.clear();
+            dim_p5.clear();
+            dim_s1.clear();
+            dim_s2.clear();
+            dim_kflags.clear();
+            dim_has_tm.clear();
+            dim_tm.clear();
+            dim_has_to.clear();
+            dim_to_strs.clear();
+            dim_trot.clear();
+            dim_att.clear();
+            dim_has_am.clear();
+            dim_am.clear();
+            dim_has_ab.clear();
+            dim_ab.clear();
+            dim_has_ext.clear();
+            dim_ext.clear();
+        }
+        if (!vp_cp.empty()) {
+            CadfViewportBatch b{};
+            b.count = vp_cp.size();
+            b.common = vp_cp.data();
+            b.centers = reinterpret_cast<const double(*)[3]>(vp_center.data());
+            b.widths = vp_w.data();
+            b.heights = vp_h.data();
+            b.view_centers = reinterpret_cast<const double(*)[2]>(vp_vc.data());
+            b.view_targets = reinterpret_cast<const double(*)[3]>(vp_vt.data());
+            b.view_directions = reinterpret_cast<const double(*)[3]>(vp_vd.data());
+            b.view_heights = vp_vh.data();
+            b.twist_angles = vp_twist.data();
+            b.lens_lengths = vp_lens.data();
+            b.front_clip_zs = vp_fcz.data();
+            b.back_clip_zs = vp_bcz.data();
+            b.viewport_numbers = vp_num.data();
+            b.status_flags = vp_flags.data();
+            b.clip_kinds = vp_ckind.data();
+            b.clip_entity_ids = vp_ceid.data();
+            b.layer_override_offsets = vp_los.empty() ? nullptr : vp_lo_off.data();
+            b.layer_overrides = vp_los.empty() ? nullptr : vp_los.data();
+            b.layer_overrides_len = vp_los.size();
+            if (cadf_doc_push_viewports(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_viewports");
+                return false;
+            }
+            vp_cp.clear();
+            vp_center.clear();
+            vp_w.clear();
+            vp_h.clear();
+            vp_vc.clear();
+            vp_vt.clear();
+            vp_vd.clear();
+            vp_vh.clear();
+            vp_twist.clear();
+            vp_lens.clear();
+            vp_fcz.clear();
+            vp_bcz.clear();
+            vp_num.clear();
+            vp_flags.clear();
+            vp_ckind.clear();
+            vp_ceid.clear();
+            vp_lo_off.assign(1, 0);
+            vp_los.clear();
+        }
+        if (!ray_cp.empty()) {
+            CadfRayBatch b{};
+            b.count = ray_cp.size();
+            b.common = ray_cp.data();
+            b.origins = reinterpret_cast<const double(*)[3]>(ray_orig.data());
+            b.directions = reinterpret_cast<const double(*)[3]>(ray_dir.data());
+            if (cadf_doc_push_rays(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_rays");
+                return false;
+            }
+            ray_cp.clear();
+            ray_orig.clear();
+            ray_dir.clear();
+        }
+        if (!xln_cp.empty()) {
+            CadfXLineBatch b{};
+            b.count = xln_cp.size();
+            b.common = xln_cp.data();
+            b.origins = reinterpret_cast<const double(*)[3]>(xln_orig.data());
+            b.directions = reinterpret_cast<const double(*)[3]>(xln_dir.data());
+            if (cadf_doc_push_xlines(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_xlines");
+                return false;
+            }
+            xln_cp.clear();
+            xln_orig.clear();
+            xln_dir.clear();
+        }
+        if (!ldr_cp.empty()) {
+            for (std::size_t i = 0; i < ldr_ovrs.size(); ++i) {
+                if ((ldr_ovrs[i].mask & CADF_DIM_OVR_POST_FIX) != 0) {
+                    ldr_ovrs[i].post_fix = cadf_sv(ldr_ovr_pf_strs[i]);
+                }
+            }
+            CadfLeaderBatch b{};
+            b.count = ldr_cp.size();
+            b.common = ldr_cp.data();
+            b.vertex_offsets = ldr_voff.data();
+            b.vertices = ldr_verts.empty()
+                             ? nullptr
+                             : reinterpret_cast<const double(*)[3]>(ldr_verts.data());
+            b.vertices_len = ldr_verts.size();
+            b.dim_style_ids = ldr_sids.data();
+            b.overrides = ldr_ovrs.data();
+            b.has_annotation_ref = to_bool_vec(ldr_has_aref);
+            b.annotation_refs = ldr_aref.data();
+            b.annotation_types = ldr_atype.data();
+            b.arrowhead_enabled = to_bool_vec(ldr_arrow);
+            b.hookline_enabled = to_bool_vec(ldr_hook);
+            b.hookline_positive_x = to_bool_vec(ldr_hookx);
+            b.spline_path = to_bool_vec(ldr_spline);
+            b.horizontal_dirs = reinterpret_cast<const double(*)[3]>(ldr_hdir.data());
+            b.text_heights = ldr_th.data();
+            b.text_widths = ldr_tw.data();
+            b.has_extrusion = to_bool_vec(ldr_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(ldr_ext.data());
+            if (cadf_doc_push_leaders(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_leaders");
+                return false;
+            }
+            ldr_cp.clear();
+            ldr_voff.assign(1, 0);
+            ldr_verts.clear();
+            ldr_sids.clear();
+            ldr_ovrs.clear();
+            ldr_ovr_pf_strs.clear();
+            ldr_has_aref.clear();
+            ldr_aref.clear();
+            ldr_atype.clear();
+            ldr_arrow.clear();
+            ldr_hook.clear();
+            ldr_hookx.clear();
+            ldr_spline.clear();
+            ldr_hdir.clear();
+            ldr_th.clear();
+            ldr_tw.clear();
+            ldr_has_ext.clear();
+            ldr_ext.clear();
+        }
+        if (!ml_cp.empty()) {
+            for (std::size_t i = 0; i < ml_contents.size(); ++i) {
+                if (ml_contents[i].kind == CADF_MLEADER_CONTENT_MTEXT) {
+                    ml_contents[i].text = cadf_sv(ml_content_strs[i]);
+                }
+            }
+            CadfMLeaderBatch b{};
+            b.count = ml_cp.size();
+            b.common = ml_cp.data();
+            b.style_ids = ml_sids.data();
+            b.cluster_offsets = ml_clusters.empty() ? nullptr : ml_coff.data();
+            b.clusters = ml_clusters.empty() ? nullptr : ml_clusters.data();
+            b.clusters_len = ml_clusters.size();
+            const std::size_t total_lines = ml_lvoff.size() - 1;
+            b.line_vertex_offsets = total_lines == 0 ? nullptr : ml_lvoff.data();
+            b.total_lines = total_lines;
+            b.line_vertices = ml_lverts.empty()
+                                  ? nullptr
+                                  : reinterpret_cast<const double(*)[3]>(ml_lverts.data());
+            b.line_vertices_len = ml_lverts.size();
+            b.contents = ml_contents.data();
+            b.scales = ml_scales.data();
+            b.leader_types = ml_ltypes.data();
+            b.enable_landing = to_bool_vec(ml_eland);
+            b.enable_dogleg = to_bool_vec(ml_edog);
+            b.has_extrusion = to_bool_vec(ml_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(ml_ext.data());
+            if (cadf_doc_push_mleaders(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_mleaders");
+                return false;
+            }
+            ml_cp.clear();
+            ml_sids.clear();
+            ml_coff.assign(1, 0);
+            ml_clusters.clear();
+            ml_lvoff.assign(1, 0);
+            ml_lverts.clear();
+            ml_contents.clear();
+            ml_content_strs.clear();
+            ml_scales.clear();
+            ml_ltypes.clear();
+            ml_eland.clear();
+            ml_edog.clear();
+            ml_has_ext.clear();
+            ml_ext.clear();
+        }
+        if (!tb_cp.empty()) {
+            for (std::size_t i = 0; i < tb_cells.size(); ++i) {
+                if (tb_cells[i].content_kind == CADF_TABLE_CELL_TEXT) {
+                    tb_cells[i].text = cadf_sv(tb_cell_strs[i]);
+                }
+            }
+            CadfTableBatch b{};
+            b.count = tb_cp.size();
+            b.common = tb_cp.data();
+            b.style_ids = tb_sids.data();
+            b.positions = reinterpret_cast<const double(*)[3]>(tb_pos.data());
+            b.directions = reinterpret_cast<const double(*)[3]>(tb_dir.data());
+            b.rows = tb_rows.data();
+            b.cols = tb_cols.data();
+            b.row_height_offsets = tb_rhoff.data();
+            b.row_heights = tb_rh.empty() ? nullptr : tb_rh.data();
+            b.row_heights_len = tb_rh.size();
+            b.col_width_offsets = tb_cwoff.data();
+            b.col_widths = tb_cw.empty() ? nullptr : tb_cw.data();
+            b.col_widths_len = tb_cw.size();
+            b.flow_directions = tb_flow.data();
+            b.cell_offsets = tb_cells.empty() ? nullptr : tb_celloff.data();
+            b.cells = tb_cells.empty() ? nullptr : tb_cells.data();
+            b.cells_len = tb_cells.size();
+            b.merge_offsets = tb_merges.empty() ? nullptr : tb_mgoff.data();
+            b.merges = tb_merges.empty() ? nullptr : tb_merges.data();
+            b.merges_len = tb_merges.size();
+            b.has_extrusion = to_bool_vec(tb_has_ext);
+            b.extrusions = reinterpret_cast<const double(*)[3]>(tb_ext.data());
+            if (cadf_doc_push_tables(doc, job.space_id, &b) != CADF_OK) {
+                err = last_ffi_err("cadf_doc_push_tables");
+                return false;
+            }
+            tb_cp.clear();
+            tb_sids.clear();
+            tb_pos.clear();
+            tb_dir.clear();
+            tb_rows.clear();
+            tb_cols.clear();
+            tb_rhoff.assign(1, 0);
+            tb_cwoff.assign(1, 0);
+            tb_celloff.assign(1, 0);
+            tb_mgoff.assign(1, 0);
+            tb_rh.clear();
+            tb_cw.clear();
+            tb_flow.clear();
+            tb_cells.clear();
+            tb_cell_strs.clear();
+            tb_merges.clear();
+            tb_has_ext.clear();
+            tb_ext.clear();
+        }
         buffered_entities = 0;
         return true;
     };
@@ -1065,11 +1994,15 @@ bool export_space_entities(CadfDoc* doc,
         if (ent.openStatus() != Acad::eOk || ent->isErased()) {
             continue;
         }
-        if (job.skip_viewports && AcDbViewport::cast(ent.object()) != nullptr) {
-            continue;
+        if (auto* vp_check = AcDbViewport::cast(ent.object())) {
+            if (vp_check->number() == 1) {
+                continue;
+            }
         }
 
-        const std::uint64_t eid = tables.alloc_entity_id(ent.object());
+        auto eid_it = space_eids.find(oid);
+        const std::uint64_t eid =
+            (eid_it != space_eids.end()) ? eid_it->second : tables.alloc_entity_id(ent.object());
         const CadfCommonProps cp = extract_common_props(ent.object(), eid, draw_idx, tables);
         bool handled = false;
 
@@ -1381,6 +2314,147 @@ bool export_space_entities(CadfDoc* doc,
             mt_has_ext.push_back(he ? 1 : 0);
             mt_ext.push_back(ext);
             handled = true;
+        } else if (auto* tbl = AcDbTable::cast(ent.object())) {
+            // CRITICAL: Check AcDbTable BEFORE AcDbBlockReference (AcDbTable inherits AcDbBlockReference).
+            const std::uint32_t nrows = static_cast<std::uint32_t>(tbl->numRows());
+            const std::uint32_t ncols = static_cast<std::uint32_t>(tbl->numColumns());
+            if (nrows >= 1 && ncols >= 1 &&
+                static_cast<std::uint64_t>(nrows) * static_cast<std::uint64_t>(ncols) <= 1000000ULL) {
+                auto ts_it = tables.table_styles.find(tbl->tableStyle());
+                const std::uint32_t tsid =
+                    (ts_it != tables.table_styles.end()) ? ts_it->second : tables.default_table_style_id;
+                const AcGePoint3d pos = tbl->position();
+                AcGeVector3d dir = tbl->direction();
+                if (dir.length() <= 1e-12) {
+                    dir = AcGeVector3d::kXAxis;
+                }
+                std::array<double, 3> ext{};
+                const bool he = normalize_extrusion(tbl->normal(), ext);
+
+                for (std::uint32_t r = 0; r < nrows; ++r) {
+                    tb_rh.push_back(finite_pos(tbl->rowHeight(static_cast<int>(r)), 1.0));
+                }
+                for (std::uint32_t c = 0; c < ncols; ++c) {
+                    tb_cw.push_back(finite_pos(tbl->columnWidth(static_cast<int>(c)), 1.0));
+                }
+
+                for (std::uint32_t r = 0; r < nrows; ++r) {
+                    for (std::uint32_t c = 0; c < ncols; ++c) {
+                        const int ri = static_cast<int>(r);
+                        const int ci = static_cast<int>(c);
+
+                        int minR = ri, maxR = ri, minC = ci, maxC = ci;
+                        if (tbl->isMergedCell(ri, ci, &minR, &maxR, &minC, &maxC)) {
+                            if (ri == minR && ci == minC && maxR >= minR && maxC >= minC) {
+                                CadfTableCellMergeInfo mg{};
+                                mg.top_row = static_cast<std::uint32_t>(minR);
+                                mg.bottom_row = static_cast<std::uint32_t>(maxR);
+                                mg.left_col = static_cast<std::uint32_t>(minC);
+                                mg.right_col = static_cast<std::uint32_t>(maxC);
+                                tb_merges.push_back(mg);
+                            }
+                            if (ri != minR || ci != minC) {
+                                continue;
+                            }
+                        }
+
+                        CadfTableCellInfo cell{};
+                        cell.row = r;
+                        cell.col = c;
+                        cell.content_kind = CADF_TABLE_CELL_EMPTY;
+                        cell.alignment = static_cast<std::uint8_t>(
+                            std::clamp(static_cast<int>(tbl->alignment(ri, ci)), 1, 9));
+                        switch (tbl->textRotation(ri, ci)) {
+                            case AcDb::kDegrees090: cell.rotation = 1.5707963267948966; break;
+                            case AcDb::kDegrees180: cell.rotation = 3.1415926535897932; break;
+                            case AcDb::kDegrees270: cell.rotation = 4.7123889803846899; break;
+                            default: cell.rotation = 0.0; break;
+                        }
+
+                        std::string cell_txt;
+                        const AcDb::CellType ctype = tbl->cellType(ri, ci);
+                        if (ctype == AcDb::kBlockCell) {
+                            const AcDbObjectId boid = tbl->blockTableRecordId(ri, ci);
+                            auto bit = tables.blocks.find(boid);
+                            if (bit != tables.blocks.end()) {
+                                cell.content_kind = CADF_TABLE_CELL_BLOCK;
+                                cell.block_id = bit->second;
+                                cell.block_scale = finite_pos(tbl->blockScale(ri, ci), 1.0);
+                                cell.block_rotation = finite_or(tbl->blockRotation(ri, ci), 0.0);
+                                cell.block_auto_fit = tbl->isAutoScale(ri, ci);
+                            }
+                        } else {
+                            cell_txt = take_achar_utf8(tbl->textString(ri, ci));
+                            if (!cell_txt.empty()) {
+                                cell.content_kind = CADF_TABLE_CELL_TEXT;
+                            }
+                        }
+
+                        if (auto st_it = tables.text_styles.find(tbl->textStyle(ri, ci));
+                            st_it != tables.text_styles.end()) {
+                            cell.has_text_style_id = true;
+                            cell.text_style_id = st_it->second;
+                        }
+                        const double th = tbl->textHeight(ri, ci);
+                        if (std::isfinite(th) && th > 0.0) {
+                            cell.has_text_height = true;
+                            cell.text_height = th;
+                        }
+                        const AcCmColor tc = tbl->contentColor(ri, ci);
+                        if (!tc.isByLayer()) {
+                            cell.has_text_color = true;
+                            cell.text_color = from_accm_color(tc);
+                        }
+                        if (!tbl->isBackgroundColorNone(ri, ci)) {
+                            cell.has_background_color = true;
+                            cell.background_color = from_accm_color(tbl->backgroundColor(ri, ci));
+                        }
+
+                        std::uint8_t bmask = 0;
+                        if (table_cell_grid_visibility(tbl, ri, ci, AcDb::kTopMask) == AcDb::kVisible) bmask |= 1u;
+                        if (table_cell_grid_visibility(tbl, ri, ci, AcDb::kRightMask) == AcDb::kVisible) bmask |= 2u;
+                        if (table_cell_grid_visibility(tbl, ri, ci, AcDb::kBottomMask) == AcDb::kVisible) bmask |= 4u;
+                        if (table_cell_grid_visibility(tbl, ri, ci, AcDb::kLeftMask) == AcDb::kVisible) bmask |= 8u;
+                        cell.border_mask = bmask;
+
+                        const AcCmColor bc = table_cell_grid_color(tbl, ri, ci, AcDb::kTopMask);
+                        if (!bc.isByLayer()) {
+                            cell.has_border_color = true;
+                            cell.border_color = from_accm_color(bc);
+                        }
+                        const AcDb::LineWeight blw = table_cell_grid_lineweight(tbl, ri, ci, AcDb::kTopMask);
+                        if (blw != AcDb::kLnWtByLayer) {
+                            cell.has_border_lineweight = true;
+                            cell.border_lineweight = static_cast<std::int16_t>(blw);
+                        }
+
+                        const bool non_default =
+                            cell.content_kind != CADF_TABLE_CELL_EMPTY ||
+                            cell.has_text_color || cell.has_background_color ||
+                            cell.has_border_color || cell.has_border_lineweight ||
+                            bmask != 0x0F;
+                        if (non_default) {
+                            tb_cells.push_back(cell);
+                            tb_cell_strs.push_back(std::move(cell_txt));
+                        }
+                    }
+                }
+
+                tb_cp.push_back(cp);
+                tb_sids.push_back(tsid);
+                tb_pos.push_back({pos.x, pos.y, pos.z});
+                tb_dir.push_back({dir.x, dir.y, dir.z});
+                tb_rows.push_back(nrows);
+                tb_cols.push_back(ncols);
+                tb_rhoff.push_back(static_cast<std::uint32_t>(tb_rh.size()));
+                tb_cwoff.push_back(static_cast<std::uint32_t>(tb_cw.size()));
+                tb_flow.push_back(tbl->flowDirection() == AcDb::kBtoT ? 1 : 0);
+                tb_celloff.push_back(static_cast<std::uint32_t>(tb_cells.size()));
+                tb_mgoff.push_back(static_cast<std::uint32_t>(tb_merges.size()));
+                tb_has_ext.push_back(he ? 1 : 0);
+                tb_ext.push_back(ext);
+                handled = true;
+            }
         } else if (auto* mins = AcDbMInsertBlock::cast(ent.object())) {
             auto blk_it = tables.blocks.find(mins->blockTableRecord());
             if (blk_it != tables.blocks.end()) {
@@ -1421,6 +2495,447 @@ bool export_space_entities(CadfDoc* doc,
                 bi_ext.push_back(ext);
                 handled = true;
             }
+        } else if (auto* dim = AcDbDimension::cast(ent.object())) {
+            std::uint8_t dkind = 255;
+            std::array<double, 3> p1{0.0, 0.0, 0.0}, p2{0.0, 0.0, 0.0}, p3{0.0, 0.0, 0.0},
+                p4{0.0, 0.0, 0.0}, p5{0.0, 0.0, 0.0};
+            double s1 = 0.0, s2 = 0.0;
+            bool kflag = false;
+
+            auto pt3 = [](const AcGePoint3d& p) { return std::array<double, 3>{p.x, p.y, p.z}; };
+
+            if (auto* rd = AcDbRotatedDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_LINEAR;
+                p1 = pt3(rd->xLine1Point());
+                p2 = pt3(rd->xLine2Point());
+                p3 = pt3(rd->dimLinePoint());
+                s1 = finite_or(rd->rotation(), 0.0);
+                s2 = finite_or(rd->oblique(), 0.0);
+            } else if (auto* ad = AcDbAlignedDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_ALIGNED;
+                p1 = pt3(ad->xLine1Point());
+                p2 = pt3(ad->xLine2Point());
+                p3 = pt3(ad->dimLinePoint());
+                s2 = finite_or(ad->oblique(), 0.0);
+            } else if (auto* a2 = AcDb2LineAngularDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_ANGULAR;
+                p1 = pt3(a2->xLine1Start());
+                p2 = pt3(a2->xLine1End());
+                p3 = pt3(a2->xLine2Start());
+                p4 = pt3(a2->xLine2End());
+                p5 = pt3(a2->arcPoint());
+            } else if (auto* a3 = AcDb3PointAngularDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_ANGULAR_3P;
+                p1 = pt3(a3->centerPoint());
+                p2 = pt3(a3->xLine1Point());
+                p3 = pt3(a3->xLine2Point());
+                p4 = pt3(a3->arcPoint());
+            } else if (auto* dd = AcDbDiametricDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_DIAMETER;
+                p1 = pt3(dd->chordPoint());
+                p2 = pt3(dd->farChordPoint());
+                s1 = finite_or(dd->leaderLength(), 0.0);
+            } else if (auto* rad = AcDbRadialDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_RADIUS;
+                p1 = pt3(rad->center());
+                p2 = pt3(rad->chordPoint());
+                s1 = finite_or(rad->leaderLength(), 0.0);
+            } else if (auto* od = AcDbOrdinateDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_ORDINATE;
+                p1 = pt3(od->definingPoint());
+                p2 = pt3(od->leaderEndPoint());
+                p3 = pt3(od->origin());
+                kflag = od->isUsingXAxis() != Adesk::kFalse;
+            } else if (auto* arcd = AcDbArcDimension::cast(dim)) {
+                dkind = CADF_DIM_KIND_ARC_LENGTH;
+                p1 = pt3(arcd->centerPoint());
+                p2 = pt3(arcd->xLine1Point());
+                p3 = pt3(arcd->xLine2Point());
+                p4 = pt3(arcd->arcPoint());
+                kflag = arc_dim_is_partial(arcd);
+            }
+
+            if (dkind != 255) {
+                const AcDbObjectId ds_oid = dim->dimensionStyle();
+                auto ds_it = tables.dim_styles.find(ds_oid);
+                const std::uint32_t dsid =
+                    (ds_it != tables.dim_styles.end()) ? ds_it->second : tables.default_dim_style_id;
+
+                std::string ovr_pf;
+                CadfDimStyleOverrides ovr{};
+                AcDbDimStyleTableRecord* ovr_rec = nullptr;
+                if (dim->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
+                    ovr = extract_dim_style_overrides(ovr_rec, ds_oid, tables, ovr_pf);
+                    delete ovr_rec;
+                }
+
+                const bool has_tm = !dim->isUsingDefaultTextPosition();
+                const AcGePoint3d tm = dim->textPosition();
+                std::string to_str = take_achar_utf8(dim->dimensionText());
+                const bool has_to = !to_str.empty();
+                double meas = 0.0;
+                const bool has_am =
+                    (const_cast<AcDbDimension*>(dim)->measurement(meas) == Acad::eOk) &&
+                    std::isfinite(meas);
+                bool has_ab = false;
+                std::uint32_t ab_id = 0;
+                if (auto bit = tables.blocks.find(dim->dimBlockId()); bit != tables.blocks.end()) {
+                    has_ab = true;
+                    ab_id = bit->second;
+                }
+                std::array<double, 3> ext{};
+                const bool he = normalize_extrusion(dim->normal(), ext);
+
+                dim_cp.push_back(cp);
+                dim_sids.push_back(dsid);
+                dim_ovrs.push_back(ovr);
+                dim_ovr_pf_strs.push_back(std::move(ovr_pf));
+                dim_kinds.push_back(dkind);
+                dim_p1.push_back(p1);
+                dim_p2.push_back(p2);
+                dim_p3.push_back(p3);
+                dim_p4.push_back(p4);
+                dim_p5.push_back(p5);
+                dim_s1.push_back(s1);
+                dim_s2.push_back(s2);
+                dim_kflags.push_back(kflag ? 1 : 0);
+                dim_has_tm.push_back(has_tm ? 1 : 0);
+                dim_tm.push_back({tm.x, tm.y, tm.z});
+                dim_has_to.push_back(has_to ? 1 : 0);
+                dim_to_strs.push_back(std::move(to_str));
+                dim_trot.push_back(finite_or(dim->textRotation(), 0.0));
+                dim_att.push_back(static_cast<std::uint8_t>(
+                    std::clamp(static_cast<int>(dim->textAttachment()), 1, 9)));
+                dim_has_am.push_back(has_am ? 1 : 0);
+                dim_am.push_back(has_am ? meas : 0.0);
+                dim_has_ab.push_back(has_ab ? 1 : 0);
+                dim_ab.push_back(ab_id);
+                dim_has_ext.push_back(he ? 1 : 0);
+                dim_ext.push_back(ext);
+                handled = true;
+            }
+        } else if (auto* vp = AcDbViewport::cast(ent.object())) {
+            if (vp->number() != 1) {
+                const AcGePoint3d center = vp->centerPoint();
+                const AcGePoint2d vc = vp->viewCenter();
+                const AcGePoint3d vt = vp->viewTarget();
+                AcGeVector3d vd = vp->viewDirection();
+                if (vd.length() <= 1e-12) {
+                    vd = AcGeVector3d::kZAxis;
+                }
+                const double w = finite_pos(vp->width(), 1.0);
+                const double h = finite_pos(vp->height(), 1.0);
+                const double vh = finite_pos(vp->viewHeight(), h);
+                const double lens = finite_pos(vp->lensLength(), 50.0);
+
+                std::uint32_t flags = 0;
+                if (vp->isOn()) flags |= CADF_VIEWPORT_FLAG_ON;
+                if (vp->isLocked()) flags |= CADF_VIEWPORT_FLAG_LOCKED;
+                if (vp->isPerspectiveOn()) flags |= CADF_VIEWPORT_FLAG_PERSPECTIVE;
+                if (vp->isFrontClipOn()) flags |= CADF_VIEWPORT_FLAG_FRONT_CLIP;
+                if (vp->isBackClipOn()) flags |= CADF_VIEWPORT_FLAG_BACK_CLIP;
+                if (vp->isUcsFollowModeOn()) flags |= CADF_VIEWPORT_FLAG_UCS_FOLLOW;
+                if (vp->isNonRectClipOn()) flags |= CADF_VIEWPORT_FLAG_NON_RECT_CLIP;
+
+                std::uint8_t ckind = CADF_VIEWPORT_CLIP_NONE;
+                std::uint64_t ceid = 0;
+                const AcDbObjectId clip_oid = vp->nonRectClipEntityId();
+                if (!clip_oid.isNull()) {
+                    if (auto cit = space_eids.find(clip_oid); cit != space_eids.end()) {
+                        ckind = CADF_VIEWPORT_CLIP_ENTITY_REF;
+                        ceid = cit->second;
+                    }
+                }
+
+                // Collect frozen layers and per-viewport layer property overrides.
+                std::unordered_set<AcDbObjectId, ObjectIdHash> frozen_set;
+                AcDbObjectIdArray frozen_ids;
+                if (vp->getFrozenLayerList(frozen_ids) == Acad::eOk) {
+                    for (int fi = 0; fi < frozen_ids.length(); ++fi) {
+                        frozen_set.insert(frozen_ids[fi]);
+                    }
+                }
+                std::vector<CadfViewportLayerOverride> this_los;
+                for (const auto& [layer_oid, cadf_lid] : tables.layers) {
+                    const bool is_frozen = frozen_set.count(layer_oid) > 0;
+                    CadfViewportLayerOverride lo{};
+                    lo.layer_id = cadf_lid;
+                    lo.frozen = is_frozen;
+
+                    bool any_ovr = is_frozen;
+                    AcDbObjectPointer<AcDbLayerTableRecord> lrec(layer_oid, AcDb::kForRead);
+                    if (lrec.openStatus() == Acad::eOk) {
+                        bool is_ovr = false;
+                        const AcCmColor c = lrec->color(oid, is_ovr);
+                        if (is_ovr) {
+                            lo.has_color = true;
+                            lo.color = from_accm_color(c);
+                            any_ovr = true;
+                        }
+                        is_ovr = false;
+                        const AcDbObjectId ltoid = lrec->linetypeObjectId(oid, is_ovr);
+                        if (is_ovr) {
+                            if (auto ltit = tables.linetypes.find(ltoid);
+                                ltit != tables.linetypes.end()) {
+                                lo.has_linetype_id = true;
+                                lo.linetype_id = ltit->second;
+                                any_ovr = true;
+                            }
+                        }
+                        is_ovr = false;
+                        const AcDb::LineWeight lw = lrec->lineWeight(oid, is_ovr);
+                        if (is_ovr) {
+                            lo.has_lineweight = true;
+                            lo.lineweight = static_cast<std::int16_t>(lw);
+                            any_ovr = true;
+                        }
+                        is_ovr = false;
+                        const AcCmTransparency tr = lrec->transparency(oid, is_ovr);
+                        if (is_ovr && tr.isByAlpha()) {
+                            lo.has_transparency = true;
+                            lo.transparency = tr.alpha();
+                            any_ovr = true;
+                        }
+                    }
+                    if (any_ovr) {
+                        this_los.push_back(lo);
+                    }
+                }
+                std::sort(this_los.begin(),
+                          this_los.end(),
+                          [](const CadfViewportLayerOverride& a, const CadfViewportLayerOverride& b) {
+                              return a.layer_id < b.layer_id;
+                          });
+                for (const auto& lo : this_los) {
+                    vp_los.push_back(lo);
+                }
+
+                const std::int16_t vnum = vp->number() >= 2 ? vp->number() : 0;
+                vp_cp.push_back(cp);
+                vp_center.push_back({center.x, center.y, center.z});
+                vp_w.push_back(w);
+                vp_h.push_back(h);
+                vp_vc.push_back({vc.x, vc.y});
+                vp_vt.push_back({vt.x, vt.y, vt.z});
+                vp_vd.push_back({vd.x, vd.y, vd.z});
+                vp_vh.push_back(vh);
+                vp_twist.push_back(finite_or(vp->twistAngle(), 0.0));
+                vp_lens.push_back(lens);
+                vp_fcz.push_back(finite_or(vp->frontClipDistance(), 0.0));
+                vp_bcz.push_back(finite_or(vp->backClipDistance(), 0.0));
+                vp_num.push_back(vnum);
+                vp_flags.push_back(flags);
+                vp_ckind.push_back(ckind);
+                vp_ceid.push_back(ceid);
+                vp_lo_off.push_back(static_cast<std::uint32_t>(vp_los.size()));
+                handled = true;
+            }
+        } else if (auto* ray = AcDbRay::cast(ent.object())) {
+            const AcGePoint3d o = ray->basePoint();
+            const AcGeVector3d d = ray->unitDir();
+            if (d.length() > 1e-12) {
+                ray_cp.push_back(cp);
+                ray_orig.push_back({o.x, o.y, o.z});
+                ray_dir.push_back({d.x, d.y, d.z});
+                handled = true;
+            }
+        } else if (auto* xln = AcDbXline::cast(ent.object())) {
+            const AcGePoint3d o = xln->basePoint();
+            const AcGeVector3d d = xln->unitDir();
+            if (d.length() > 1e-12) {
+                xln_cp.push_back(cp);
+                xln_orig.push_back({o.x, o.y, o.z});
+                xln_dir.push_back({d.x, d.y, d.z});
+                handled = true;
+            }
+        } else if (auto* ldr = AcDbLeader::cast(ent.object())) {
+            const int nv = ldr->numVertices();
+            if (nv >= 2) {
+                for (int vi = 0; vi < nv; ++vi) {
+                    const AcGePoint3d p = ldr->vertexAt(vi);
+                    ldr_verts.push_back({p.x, p.y, p.z});
+                }
+                const AcDbObjectId ds_oid = ldr->dimensionStyle();
+                auto ds_it = tables.dim_styles.find(ds_oid);
+                const std::uint32_t dsid =
+                    (ds_it != tables.dim_styles.end()) ? ds_it->second : tables.default_dim_style_id;
+
+                std::string ovr_pf;
+                CadfDimStyleOverrides ovr{};
+                AcDbDimStyleTableRecord* ovr_rec = nullptr;
+                if (ldr->getDimstyleData(ovr_rec) == Acad::eOk && ovr_rec != nullptr) {
+                    ovr = extract_dim_style_overrides(ovr_rec, ds_oid, tables, ovr_pf);
+                    delete ovr_rec;
+                }
+
+                bool has_aref = false;
+                std::uint64_t aref = 0;
+                const AcDbObjectId aoid = ldr->annotationObjId();
+                if (!aoid.isNull()) {
+                    if (auto ait = space_eids.find(aoid); ait != space_eids.end()) {
+                        has_aref = true;
+                        aref = ait->second;
+                    }
+                }
+                std::uint8_t atype = 3;
+                switch (ldr->annoType()) {
+                    case AcDbLeader::kMText: atype = 0; break;
+                    case AcDbLeader::kFcf: atype = 1; break;
+                    case AcDbLeader::kBlockRef: atype = 2; break;
+                    case AcDbLeader::kNoAnno:
+                    default: atype = 3; break;
+                }
+                std::array<double, 3> ext{};
+                const bool he = normalize_extrusion(ldr->normal(), ext);
+
+                ldr_cp.push_back(cp);
+                ldr_voff.push_back(static_cast<std::uint32_t>(ldr_verts.size()));
+                ldr_sids.push_back(dsid);
+                ldr_ovrs.push_back(ovr);
+                ldr_ovr_pf_strs.push_back(std::move(ovr_pf));
+                ldr_has_aref.push_back(has_aref ? 1 : 0);
+                ldr_aref.push_back(aref);
+                ldr_atype.push_back(atype);
+                ldr_arrow.push_back(ldr->hasArrowHead() ? 1 : 0);
+                ldr_hook.push_back(ldr->hasHookLine() ? 1 : 0);
+                ldr_hookx.push_back(1);
+                ldr_spline.push_back(ldr->isSplined() ? 1 : 0);
+                ldr_hdir.push_back({1.0, 0.0, 0.0});
+                ldr_th.push_back(finite_nonneg(ldr->annoHeight(), 0.0));
+                ldr_tw.push_back(finite_nonneg(ldr->annoWidth(), 0.0));
+                ldr_has_ext.push_back(he ? 1 : 0);
+                ldr_ext.push_back(ext);
+                handled = true;
+            }
+        } else if (auto* ml = AcDbMLeader::cast(ent.object())) {
+            const AcDbObjectId mls_oid = get_mleader_style_id(ml);
+            auto mls_it = tables.mleader_styles.find(mls_oid);
+            const std::uint32_t mlsid =
+                (mls_it != tables.mleader_styles.end()) ? mls_it->second : tables.default_mleader_style_id;
+
+            AcDbIntArray cluster_indices;
+            if (ml->getLeaderIndexes(cluster_indices) == Acad::eOk) {
+                for (int ci = 0; ci < cluster_indices.length(); ++ci) {
+                    const int cidx = cluster_indices[ci];
+                    AcGeVector3d ddir(1.0, 0.0, 0.0);
+                    ml->getDoglegDirection(cidx, ddir);
+                    double dlen = 0.0;
+                    if (ml->doglegLength(cidx, dlen) != Acad::eOk) {
+                        dlen = ml->doglegLength();
+                    }
+                    AcDbIntArray line_indices;
+                    const std::uint32_t line_start = static_cast<std::uint32_t>(ml_lvoff.size() - 1);
+                    AcGePoint3d landing_pt(0.0, 0.0, 0.0);
+                    bool got_landing = false;
+                    if (mleader_cluster_line_indexes(ml, cidx, line_indices) == Acad::eOk) {
+                        for (int li = 0; li < line_indices.length(); ++li) {
+                            const int lidx = line_indices[li];
+                            int nv = 0;
+                            if (ml->numVertices(lidx, nv) == Acad::eOk && nv >= 1) {
+                                for (int vi = 0; vi < nv; ++vi) {
+                                    AcGePoint3d pt;
+                                    if (ml->getVertex(lidx, vi, pt) == Acad::eOk) {
+                                        ml_lverts.push_back({pt.x, pt.y, pt.z});
+                                        if (vi == nv - 1 && !got_landing) {
+                                            landing_pt = pt;
+                                            got_landing = true;
+                                        }
+                                    }
+                                }
+                                ml_lvoff.push_back(static_cast<std::uint32_t>(ml_lverts.size()));
+                            }
+                        }
+                    }
+                    const std::uint32_t line_count =
+                        static_cast<std::uint32_t>((ml_lvoff.size() - 1) - line_start);
+                    CadfMLeaderClusterInfo cinfo{};
+                    cinfo.landing_point[0] = landing_pt.x;
+                    cinfo.landing_point[1] = landing_pt.y;
+                    cinfo.landing_point[2] = landing_pt.z;
+                    cinfo.dogleg_vector[0] = ddir.x;
+                    cinfo.dogleg_vector[1] = ddir.y;
+                    cinfo.dogleg_vector[2] = ddir.z;
+                    cinfo.dogleg_length = finite_nonneg(dlen, 0.0);
+                    cinfo.line_offset = line_start;
+                    cinfo.line_count = line_count;
+                    ml_clusters.push_back(cinfo);
+                }
+            }
+
+            CadfMLeaderContentInfo cinfo{};
+            std::string mt_str;
+            const AcDbMLeaderStyle::ContentType ctype = ml->contentType();
+            if (ctype == AcDbMLeaderStyle::kMTextContent) {
+                AcDbMText* mt_raw = ml->mtext();
+                if (mt_raw != nullptr) {
+                    cinfo.kind = CADF_MLEADER_CONTENT_MTEXT;
+                    const AcGePoint3d loc = mt_raw->location();
+                    const AcGeVector3d dir = mt_raw->direction();
+                    cinfo.position[0] = loc.x;
+                    cinfo.position[1] = loc.y;
+                    cinfo.position[2] = loc.z;
+                    cinfo.direction[0] = dir.x;
+                    cinfo.direction[1] = dir.y;
+                    cinfo.direction[2] = dir.z;
+                    mt_str = take_achar_utf8(mt_raw->contents());
+                    auto st_it = tables.text_styles.find(mt_raw->textStyle());
+                    cinfo.text_style_id =
+                        (st_it != tables.text_styles.end()) ? st_it->second : tables.default_style_id;
+                    cinfo.text_height = finite_pos(mt_raw->textHeight(), 0.18);
+                    cinfo.width = finite_nonneg(mt_raw->width(), 0.0);
+                    cinfo.rotation = finite_or(mt_raw->rotation(), 0.0);
+                    cinfo.attachment = static_cast<std::uint8_t>(
+                        std::clamp(static_cast<int>(mt_raw->attachment()), 1, 9));
+                    cinfo.color = from_accm_color(mt_raw->color());
+                    delete mt_raw;
+                } else {
+                    cinfo.kind = CADF_MLEADER_CONTENT_NONE;
+                }
+            } else if (ctype == AcDbMLeaderStyle::kBlockContent) {
+                auto bit = tables.blocks.find(ml->blockContentId());
+                if (bit != tables.blocks.end()) {
+                    cinfo.kind = CADF_MLEADER_CONTENT_BLOCK;
+                    cinfo.block_id = bit->second;
+                    AcGePoint3d bpos(0.0, 0.0, 0.0);
+                    ml->getBlockPosition(bpos);
+                    cinfo.position[0] = bpos.x;
+                    cinfo.position[1] = bpos.y;
+                    cinfo.position[2] = bpos.z;
+                    const AcGeScale3d bsc = ml->blockScale();
+                    cinfo.scale[0] = bsc.sx;
+                    cinfo.scale[1] = bsc.sy;
+                    cinfo.scale[2] = bsc.sz;
+                    cinfo.rotation = finite_or(ml->blockRotation(), 0.0);
+                    cinfo.color = from_accm_color(ml->blockColor());
+                } else {
+                    cinfo.kind = CADF_MLEADER_CONTENT_NONE;
+                }
+            } else {
+                cinfo.kind = CADF_MLEADER_CONTENT_NONE;
+            }
+
+            std::uint8_t ltype = 1;
+            switch (ml->leaderLineType()) {
+                case AcDbMLeaderStyle::kInVisibleLeader: ltype = 0; break;
+                case AcDbMLeaderStyle::kSplineLeader: ltype = 2; break;
+                case AcDbMLeaderStyle::kStraightLeader:
+                default: ltype = 1; break;
+            }
+            std::array<double, 3> ext{};
+            const bool he = normalize_extrusion(ml->normal(), ext);
+
+            ml_cp.push_back(cp);
+            ml_sids.push_back(mlsid);
+            ml_coff.push_back(static_cast<std::uint32_t>(ml_clusters.size()));
+            ml_contents.push_back(cinfo);
+            ml_content_strs.push_back(std::move(mt_str));
+            ml_scales.push_back(finite_pos(ml->scale(), 1.0));
+            ml_ltypes.push_back(ltype);
+            ml_eland.push_back(ml->enableLanding() ? 1 : 0);
+            ml_edog.push_back(ml->enableDogleg() ? 1 : 0);
+            ml_has_ext.push_back(he ? 1 : 0);
+            ml_ext.push_back(ext);
+            handled = true;
         }
 
         if (handled) {
@@ -1497,6 +3012,18 @@ bool cadf_export_from_db(AcDbDatabase* db, const char* path_utf8, std::string& e
 
     std::vector<SpaceExportJob> jobs;
     if (!export_layouts_and_blocks(db, doc_guard.doc, tables, jobs, err)) {
+        return false;
+    }
+
+    // Export v0.2 extended style tables AFTER blocks (arrow/content BlockIds exist)
+    // and BEFORE sidecar import & space entities (CSDC v3 remapping & entity style resolution).
+    if (!export_dim_styles(db, doc_guard.doc, tables, err)) {
+        return false;
+    }
+    if (!export_mleader_styles(db, doc_guard.doc, tables, err)) {
+        return false;
+    }
+    if (!export_table_styles(db, doc_guard.doc, tables, err)) {
         return false;
     }
 
